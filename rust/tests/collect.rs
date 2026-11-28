@@ -892,7 +892,11 @@ fn vercel_credits_use_the_environment_key_and_preserve_the_last_reading_on_error
         server.last().expect("request").headers["authorization"],
         "Bearer stub-env-gateway-key"
     );
-    let original = sandbox.state_text("lane-credits.json");
+    let mut credits: Value =
+        serde_json::from_str(&sandbox.state_text("lane-credits.json")).expect("credits");
+    credits["vercel"]["at"] = json!(1_795_783_606.0);
+    let original = credits.to_string();
+    std::fs::write(sandbox.state("lane-credits.json"), &original).expect("fixed reading timestamp");
     for reply in [
         Reply::Status(401),
         Reply::Json("{\"error\":\"unauthorized\"}".to_string()),
