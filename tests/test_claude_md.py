@@ -1,4 +1,5 @@
 from pathlib import Path
+import shlex
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -34,6 +35,13 @@ class ClaudeMdTests(unittest.TestCase):
 
     def test_build_matches_ci(self):
         self.assertEqual(self.command_line("Build").split("`")[1], self.ci_command("Compile"))
+
+    def test_build_inputs_exist(self):
+        command = shlex.split(self.ci_command("Compile"))
+        self.assertEqual(command[:3], ["python3", "-m", "py_compile"])
+        for source in command[3:]:
+            with self.subTest(source=source):
+                self.assertTrue(any(REPO.glob(source)), f"missing compile input: {source}")
 
     def test_test_matches_ci(self):
         self.assertEqual(self.command_line("Test").split("`")[1], self.ci_command("Run tests").removesuffix(" -v"))

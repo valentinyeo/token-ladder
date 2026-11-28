@@ -236,6 +236,7 @@ impl Sandbox {
             .env_remove("OPENROUTER_API_KEY")
             .env_remove("OPENCODE_API_KEY")
             .env_remove("COMMANDCODE_API_KEY")
+            .env_remove("AI_GATEWAY_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -802,6 +803,47 @@ fn read_credits_stores_the_balances_quietly_when_a_key_is_missing() {
 }
 
 #[test]
+fn vercel_credits_accept_the_gateway_string_balance() {
+    let sandbox = Sandbox::new("vercel-string");
+    sandbox.config(sandbox.base_config());
+    sandbox.write(
+        ".npm-global/bin/pi",
+        "#!/bin/sh\nprintf 'stub-gateway-key\\n'\n",
+    );
+    std::fs::set_permissions(
+        sandbox.home.join(".npm-global/bin/pi"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("executable pi");
+    let server = stub(Reply::Json(
+        json!({"balance": "1.21", "token_pass": {"remaining": "56.44", "resets_at": "2026-12-05T08:00:00Z"}}).to_string(),
+    ));
+    let output = sandbox
+        .command(&["pick", "--read-credits", "vercel"])
+        .env_remove("AI_GATEWAY_API_KEY")
+        .env("TOKEN_LADDER_VERCEL_CREDITS_URL", &server.url)
+        .output()
+        .expect("credits run");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "vercel $56.44"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let credits: Value =
+        serde_json::from_str(&sandbox.state_text("lane-credits.json")).expect("credits");
+    assert_eq!(credits["vercel"]["usd"], 56.44);
+    assert_eq!(
+        server.last().expect("request").headers["authorization"],
+        "Bearer stub-gateway-key"
+    );
+}
+
+#[test]
 fn opencode_usage_export_prints_the_csv_and_reports_a_missing_key() {
     let sandbox = Sandbox::new("export");
     sandbox.config(sandbox.base_config());
@@ -827,4 +869,48 @@ fn opencode_usage_export_prints_the_csv_and_reports_a_missing_key() {
         request.headers.get("authorization").map(String::as_str),
         Some("Bearer opencode-usage-key")
     );
+}
+
+#[test]
+fn vercel_credits_use_the_environment_key_and_preserve_the_last_reading_on_errors() {
+    let sandbox = Sandbox::new("vercel-env");
+    sandbox.config(sandbox.base_config());
+    let server = stub(Reply::Json(
+        json!({"balance": "12.34", "total_used": "7.5"}).to_string(),
+    ));
+    let output = sandbox
+        .command(&["pick", "--read-credits", "vercel"])
+        .env("AI_GATEWAY_API_KEY", "stub-env-gateway-key")
+        .env("TOKEN_LADDER_VERCEL_CREDITS_URL", &server.url)
+        .output()
+        .expect("credits run");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "vercel $12.34"
+    );
+    assert_eq!(
+        server.last().expect("request").headers["authorization"],
+        "Bearer stub-env-gateway-key"
+    );
+    let mut credits: Value =
+        serde_json::from_str(&sandbox.state_text("lane-credits.json")).expect("credits");
+    credits["vercel"]["at"] = json!(1_795_783_606.0);
+    let original = credits.to_string();
+    std::fs::write(sandbox.state("lane-credits.json"), &original).expect("fixed reading timestamp");
+    for reply in [
+        Reply::Status(401),
+        Reply::Json("{\"error\":\"unauthorized\"}".to_string()),
+        Reply::Json("invalid JSON".to_string()),
+    ] {
+        let server = stub(reply);
+        let output = sandbox
+            .command(&["pick", "--read-credits", "vercel"])
+            .env("AI_GATEWAY_API_KEY", "stub-env-gateway-key")
+            .env("TOKEN_LADDER_VERCEL_CREDITS_URL", &server.url)
+            .output()
+            .expect("credits error");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read vercel credit"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("stub-env-gateway-key"));
+        assert_eq!(sandbox.state_text("lane-credits.json"), original);
+    }
 }

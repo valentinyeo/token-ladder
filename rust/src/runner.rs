@@ -1,11 +1,10 @@
 use crate::config::{
-    home_dir, iso_stamp, parse_stamp, Config, Credits, LaneSpec, Limits, Pools, StatePaths, Status,
+    iso_stamp, parse_stamp, Config, Credits, LaneSpec, Limits, Pools, StatePaths, Status,
 };
 use crate::domain::{Rung, RungContext, RUNGS};
 use crate::picker::{self, PickContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,8 +13,6 @@ pub const NO_LANE_EXIT: u8 = 75;
 pub const FAILED_EXIT: u8 = 1;
 pub const USAGE_EXIT: u8 = 2;
 pub const DEFAULT_BRIEF: &str = "brief.txt";
-pub const WORKER_SHIMS: &str = "bin/worker-shims";
-pub const VSTACK_SHIMS: &str = ".local/state/vstack/worker-shims";
 pub const AUTHOR_BRIEF_LINE: &str = "Your PR body must contain exactly: Author model: {}";
 pub const WORKER_MARKER: &str = "PLAN_PICK_WORKER";
 pub const AUTHOR_MARKER: &str = "PLAN_PICK_AUTHOR_MODEL";
@@ -222,13 +219,12 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
                 "plan-pick: lane {lane_name} gets no Author model line (no readable --model or unknown family)"
             );
         }
-        let shims = worker_shims();
-        let attempt = run_worker(&command, &shims);
+        let attempt = run_worker(&command);
         drop_brief(&brief_copy);
         let attempt = attempt?;
         let empty = attempt.output.trim().is_empty();
         let pr_url = last_pr_url(&attempt.output);
-        if let Some(refused) = shim_refusal(&attempt.output).filter(|_| pr_url.is_none()) {
+        if let Some(refused) = environment_refusal(&attempt.output).filter(|_| pr_url.is_none()) {
             let row = launch_row(
                 now,
                 Some(&lane_name),
@@ -253,7 +249,7 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
                 },
             )?;
             eprintln!(
-                "plan-pick: lane {lane_name} stopped on a worker-shim refusal ({refused}); recorded as environment, no rung climb"
+                "plan-pick: lane {lane_name} stopped on an environment refusal ({refused}); recorded as environment, no rung climb"
             );
             return Ok(FAILED_EXIT);
         }
@@ -418,19 +414,13 @@ fn rate_text(text: &str) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-pub fn shim_refusal(output: &str) -> Option<String> {
+pub fn environment_refusal(output: &str) -> Option<String> {
     for line in output.lines() {
         let trimmed = line.trim();
-        for marker in [
-            "plan-pick worker:",
-            "worker shim refused:",
-            "BLOCKED by heavy-local-guard:",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(marker) {
-                let said = first_sentence(rest);
-                if !said.is_empty() {
-                    return Some(said);
-                }
+        if let Some(rest) = trimmed.strip_prefix("BLOCKED by heavy-local-guard:") {
+            let said = first_sentence(rest);
+            if !said.is_empty() {
+                return Some(said);
             }
         }
         if let Some(name) = trimmed.strip_suffix("is not installed on this host") {
@@ -636,7 +626,7 @@ fn drop_brief(path: &Option<PathBuf>) {
 }
 
 pub fn repo_root() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates = Vec::new();
     if let Some(root) = std::env::var_os("TOKEN_LADDER_ROOT") {
         candidates.push(PathBuf::from(root));
     }
@@ -647,37 +637,54 @@ pub fn repo_root() -> Option<PathBuf> {
     candidates
         .into_iter()
         .map(|path| path.canonicalize().unwrap_or(path))
-        .find(|path| path.join(WORKER_SHIMS).is_dir())
+        .find(|path| path.join("config.json").is_file())
 }
 
-pub fn worker_shims() -> Vec<PathBuf> {
-    let mut shims: Vec<PathBuf> = Vec::new();
-    if let Some(root) = repo_root() {
-        shims.push(root.join(WORKER_SHIMS));
+const SCOPE_ARGS: [&str; 7] = [
+    "--user",
+    "--scope",
+    "-p",
+    "CPUQuota=200%",
+    "-p",
+    "MemoryMax=4G",
+    "--",
+];
+
+fn systemd_scope_available() -> bool {
+    if std::env::var_os("PLAN_PICK_NO_SYSTEMD_RUN").is_some() {
+        return false;
     }
-    let vstack = home_dir().join(VSTACK_SHIMS);
-    if vstack.is_dir() {
-        shims.push(vstack);
+    let mut version = Command::new("systemd-run");
+    version.args(["--user", "--version"]).stdin(Stdio::null());
+    if !crate::usage::run_with_timeout(&mut version, None, std::time::Duration::from_secs(2))
+        .is_some_and(|output| output.status.success())
+    {
+        return false;
     }
-    shims.into_iter().filter(|path| path.is_dir()).collect()
+    let mut probe = Command::new("systemd-run");
+    probe.args(SCOPE_ARGS).arg("true").stdin(Stdio::null());
+    crate::usage::run_with_timeout(&mut probe, None, std::time::Duration::from_secs(2))
+        .is_some_and(|output| output.status.success())
 }
 
-fn worker_path(shims: &[PathBuf]) -> OsString {
-    let mut parts: Vec<OsString> = shims.iter().map(|path| path.clone().into()).collect();
-    if let Some(path) = std::env::var_os("PATH") {
-        parts.extend(std::env::split_paths(&path).map(PathBuf::into_os_string));
-    }
-    std::env::join_paths(parts).unwrap_or_default()
-}
-
-fn worker_command(command: &str, shims: &[PathBuf]) -> Command {
-    let mut worker = Command::new("bash");
+fn worker_command(command: &str) -> Command {
+    let mut worker = if systemd_scope_available() {
+        let mut scope = Command::new("systemd-run");
+        scope.args(SCOPE_ARGS).arg("bash");
+        scope
+    } else {
+        Command::new("bash")
+    };
     worker
-        .arg("-c")
+        .args([
+            "-c",
+            "if command -v timeout >/dev/null 2>&1; then exec timeout --kill-after=30 2700 bash -c \"$1\"; else exec bash -c \"$1\"; fi",
+            "bash",
+        ])
         .arg(format!("{{ {command}; }} 2>&1"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     for name in REMOVED_NAMES {
         worker.env_remove(name);
     }
@@ -690,14 +697,13 @@ fn worker_command(command: &str, shims: &[PathBuf]) -> Command {
             worker.env_remove(&name);
         }
     }
-    worker.env("PATH", worker_path(shims));
     worker.env(WORKER_MARKER, "1");
     worker
 }
 
-fn run_worker(command: &str, shims: &[PathBuf]) -> Result<Attempt, RunnerError> {
+fn run_worker(command: &str) -> Result<Attempt, RunnerError> {
     let started = std::time::Instant::now();
-    let mut child = worker_command(command, shims)
+    let mut child = worker_command(command)
         .spawn()
         .map_err(RunnerError::Spawn)?;
     let mut output = String::new();
@@ -1113,6 +1119,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_wrapper_preserves_output_quoting_and_exit_status() {
+        for code in [0, 42, 124] {
+            let output = worker_command(&format!(
+                "printf '%s\\n' 'worker $HOME \"quoted\"'; printf '%s\\n' 'stderr' >&2; exit {code}"
+            ))
+            .output()
+            .unwrap();
+            assert_eq!(output.status.code(), Some(code));
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                "worker $HOME \"quoted\"\nstderr\n"
+            );
+        }
+    }
+
+    #[test]
     fn sha256_matches_the_reference_digests() {
         assert_eq!(
             hex(&sha256(b"")),
@@ -1179,24 +1201,16 @@ mod tests {
     }
 
     #[test]
-    fn shim_refusal_reads_every_refusal_shape() {
+    fn environment_refusal_reads_every_refusal_shape() {
         assert_eq!(
-            shim_refusal("plan-pick worker: sleep 240 refused (over 30s). more").as_deref(),
-            Some("sleep 240 refused (over 30s)")
-        );
-        assert_eq!(
-            shim_refusal("worker shim refused: gh pr checks --watch").as_deref(),
-            Some("gh pr checks --watch")
-        );
-        assert_eq!(
-            shim_refusal("BLOCKED by heavy-local-guard: agy is not a worker").as_deref(),
+            environment_refusal("BLOCKED by heavy-local-guard: agy is not a worker").as_deref(),
             Some("agy is not a worker")
         );
         assert_eq!(
-            shim_refusal("cursor-agent is not installed on this host").as_deref(),
+            environment_refusal("cursor-agent is not installed on this host").as_deref(),
             Some("cursor-agent is not installed on this host")
         );
-        assert_eq!(shim_refusal("all good"), None);
+        assert_eq!(environment_refusal("all good"), None);
     }
 
     #[test]

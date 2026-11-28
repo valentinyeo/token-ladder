@@ -24,9 +24,8 @@ impl Sandbox {
         let home = root.join("home");
         let worktree = root.join("worktree");
         std::fs::create_dir_all(home.join(".local/state/token-ladder")).ok();
-        std::fs::create_dir_all(worktree.join("bin/worker-shims")).ok();
+        std::fs::create_dir_all(&worktree).ok();
         std::fs::write(worktree.join("brief.txt"), "Ticket: VSTA-343\nRung: medium\n").ok();
-        std::fs::write(worktree.join("bin/worker-shims/sleep"), "#!/bin/sh\nexit 1\n").ok();
         Sandbox {
             config: root.join("config.json"),
             root,
@@ -64,6 +63,7 @@ impl Sandbox {
             .env_remove("TOKEN_LADDER_LOCAL_CONFIG")
             .env_remove("PLAN_PICK_LAUNCHES")
             .env_remove("MULTIBOT_SESSION")
+            .env("PLAN_PICK_NO_SYSTEMD_RUN", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -135,7 +135,7 @@ fn now_epoch() -> f64 {
 }
 
 #[test]
-fn run_unsets_multiprompt_tab_and_prepends_the_worker_shims() {
+fn run_unsets_multiprompt_tab_and_preserves_path() {
     let sandbox = Sandbox::new("env").with_config(config(vec![lane(
         "stub-a",
         "printf '%s' \"${MULTIPROMPT_TAB-unset}\" > tab.txt; printf '%s' \"$PATH\" > path.txt; \
@@ -149,14 +149,7 @@ fn run_unsets_multiprompt_tab_and_prepends_the_worker_shims() {
         .expect("binary runs");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(sandbox.worktree_text("tab.txt"), "unset");
-    let shims = sandbox.worktree.join("bin/worker-shims");
-    assert!(
-        sandbox
-            .worktree_text("path.txt")
-            .starts_with(&shims.display().to_string()),
-        "PATH does not start with the worker shims: {}",
-        sandbox.worktree_text("path.txt")
-    );
+    assert_eq!(sandbox.worktree_text("path.txt"), std::env::var("PATH").expect("PATH"));
     let launches = sandbox.launches();
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0]["lane"], "stub-a");
@@ -227,14 +220,14 @@ fn run_marks_empty_credit_limited_with_the_credit_hours() {
 }
 
 #[test]
-fn run_records_a_worker_shim_refusal_as_environment_without_climbing() {
-    let sandbox = Sandbox::new("shim").with_config(config(vec![lane(
+fn run_records_an_environment_refusal_without_climbing() {
+    let sandbox = Sandbox::new("environment").with_config(config(vec![lane(
         "stub-a",
-        "echo 'plan-pick worker: sleep 240 refused (over 30s; workers push and exit)'; exit 3",
+        "echo 'BLOCKED by heavy-local-guard: tests must run in CI'; exit 3",
     )]));
     let (code, _out, err) = sandbox.run(&["pick", "--run"]);
     assert_ne!(code, 0);
-    assert!(err.contains("worker-shim refusal"), "{err}");
+    assert!(err.contains("environment refusal"), "{err}");
     assert!(err.contains("no rung climb"), "{err}");
     let attempts = sandbox.attempts();
     assert_eq!(attempts["ticket:VSTA-343"]["failure"], "environment");
@@ -573,4 +566,84 @@ fn pools_json_reads_a_pools_wrapper_without_a_timestamp() {
     assert_eq!(value["codex"]["state"], "ON");
     assert_eq!(value["codex"]["used_pct"], 56.0);
     assert!(value.get("pools").is_none());
+}
+
+#[test]
+fn workers_use_capped_scopes_or_fall_back_without_changing_path() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, has_timeout) in [
+        ("available", true),
+        ("no-bus", true),
+        ("no-version", true),
+        ("disabled", true),
+        ("missing", true),
+        ("available", false),
+        ("no-bus", false),
+        ("no-version", false),
+        ("disabled", false),
+        ("missing", false),
+    ] {
+        let sandbox =
+            Sandbox::new(&format!("scope-{mode}-{has_timeout}")).with_config(config(vec![lane(
+                "stub-a",
+                "echo ran >> runs.txt; echo https://github.com/valentinyeo/token-ladder/pull/7",
+            )]));
+        let bin = sandbox.root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin directory");
+        std::os::unix::fs::symlink("/bin/bash", bin.join("bash")).expect("bash on PATH");
+        if has_timeout {
+            let path = bin.join("timeout");
+            std::fs::write(
+                &path,
+                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> timeout-calls.txt\nshift 2\nexec \"$@\"\n",
+            )
+            .expect("timeout stub");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable timeout stub");
+        }
+        if mode != "missing" {
+            let script = format!(
+                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> scope-calls.txt\nif [[ $* == *RuntimeMaxSec* ]]; then exit 1; fi\nif [[ $2 == --version ]]; then {} ; fi\nif [[ ${{!#}} == true ]]; then {} ; fi\nwhile [[ $1 != -- ]]; do shift; done\nshift\nexec \"$@\"\n",
+                if mode == "no-version" { "exit 1" } else { "exit 0" },
+                if mode == "no-bus" { "exit 1" } else { "exit 0" },
+            );
+            let path = bin.join("systemd-run");
+            std::fs::write(&path, script).expect("systemd stub");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable stub");
+        }
+        let mut command = sandbox.command(&["pick", "--run"]);
+        command.env("PATH", &bin);
+        if mode != "disabled" {
+            command.env_remove("PLAN_PICK_NO_SYSTEMD_RUN");
+        }
+        let output = command.output().expect("run");
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(sandbox.worktree_text("runs.txt"), "ran\n", "{mode}");
+        let timeout_calls = sandbox.worktree_text("timeout-calls.txt");
+        if has_timeout {
+            assert!(
+                timeout_calls.starts_with("--kill-after=30 2700 bash -c "),
+                "{mode}: {timeout_calls}"
+            );
+            assert_eq!(timeout_calls.lines().count(), 1, "{mode}: {timeout_calls}");
+        } else {
+            assert!(timeout_calls.is_empty(), "{mode}: {timeout_calls}");
+        }
+        let calls = sandbox.worktree_text("scope-calls.txt");
+        assert!(!calls.contains("RuntimeMaxSec"), "{mode}: {calls}");
+        if mode == "available" {
+            assert!(calls.contains("--user --scope -p CPUQuota=200% -p MemoryMax=4G -- bash -c"), "{calls}");
+            assert_eq!(calls.lines().count(), 3);
+        } else {
+            assert!(!calls.contains("-- bash"), "{mode}: {calls}");
+            if mode == "disabled" || mode == "missing" {
+                assert!(calls.is_empty(), "{mode}: {calls}");
+            }
+        }
+    }
 }
