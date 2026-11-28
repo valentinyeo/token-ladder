@@ -36,7 +36,7 @@ While `until` is in the future, `plan-pick` runs that lane first and ignores its
 
 A worker pushes, opens or updates the PR, and exits. The parent chat owns every wait: it reads the checks, and when CI is red it starts a fresh worker with the failing output. Two guards keep a worker from sitting on a CI timer:
 
-- Workers keep the inherited `PATH`. When `systemd-run` and the user bus are available, they run in a user scope capped at 200% CPU, 4 GB RAM and 2700 seconds. If the scope probe fails, they run directly. Set `PLAN_PICK_NO_SYSTEMD_RUN` to disable scopes.
+- Workers keep the inherited `PATH`. When `systemd-run` and the user bus are available, they run in a user scope with `CPUQuota=200%` and `MemoryMax=4G`. If the scope probe fails, they run directly. Both paths use `timeout --kill-after=30 2700 bash -c ...` to cap runtime at 2700 seconds, with a forced kill after 30 more seconds. If `timeout` is missing, workers run without a runtime cap. Set `PLAN_PICK_NO_SYSTEMD_RUN` to disable scopes, not the timeout.
 - `plan-pick --run` reads `brief.txt` before it launches and refuses with exit 2 when the brief asks the worker to wait for CI: `stop when CI is green`, `wait for CI`, `watch CI`, `until checks pass`, `gh pr checks`, `sleep 240`. The one line names the phrase and the fix. A brief may read the checks once, so `push and read the PR checks` passes. A line that says `do not wait for CI` passes. `PLAN_PICK_ALLOW_CI_WAIT=1` skips the check for a reviewer run; never set it for a worker brief.
 
 Write the brief as "push, open the PR, then exit".

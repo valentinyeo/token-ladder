@@ -640,15 +640,13 @@ pub fn repo_root() -> Option<PathBuf> {
         .find(|path| path.join("config.json").is_file())
 }
 
-const SCOPE_ARGS: [&str; 9] = [
+const SCOPE_ARGS: [&str; 7] = [
     "--user",
     "--scope",
     "-p",
     "CPUQuota=200%",
     "-p",
     "MemoryMax=4G",
-    "-p",
-    "RuntimeMaxSec=2700",
     "--",
 ];
 
@@ -678,7 +676,11 @@ fn worker_command(command: &str) -> Command {
         Command::new("bash")
     };
     worker
-        .arg("-c")
+        .args([
+            "-c",
+            "if command -v timeout >/dev/null 2>&1; then exec timeout --kill-after=30 2700 bash -c \"$1\"; else exec bash -c \"$1\"; fi",
+            "bash",
+        ])
         .arg(format!("{{ {command}; }} 2>&1"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1115,6 +1117,22 @@ fn with_seconds(text: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_wrapper_preserves_output_quoting_and_exit_status() {
+        for code in [0, 42, 124] {
+            let output = worker_command(&format!(
+                "printf '%s\\n' 'worker $HOME \"quoted\"'; printf '%s\\n' 'stderr' >&2; exit {code}"
+            ))
+            .output()
+            .unwrap();
+            assert_eq!(output.status.code(), Some(code));
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                "worker $HOME \"quoted\"\nstderr\n"
+            );
+        }
+    }
 
     #[test]
     fn sha256_matches_the_reference_digests() {

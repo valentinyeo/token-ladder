@@ -1060,6 +1060,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_paths_are_sorted_for_cursor_binary_search() {
+        let env = Env::under(std::env::temp_dir().join(format!(
+            "token-ladder-ledger-paths-{}",
+            std::process::id()
+        )));
+        let root = env.home_file(PI_SESSIONS);
+        for name in ["z/session-z.jsonl", "z/session-a.jsonl", "a/session-m.jsonl"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let paths = session_files(&env);
+        assert_eq!(
+            paths,
+            ["a/session-m.jsonl", "z/session-a.jsonl", "z/session-z.jsonl"]
+                .map(|name| root.join(name))
+        );
+        for path in &paths {
+            assert!(paths.binary_search(path).is_ok());
+        }
+        std::fs::remove_dir_all(env.home).unwrap();
+    }
+
+    #[test]
     fn vercel_credits_parse_numeric_string_and_nested_balances() {
         for body in [
             json!({"balance": 12.34, "total_used": 9.0}),

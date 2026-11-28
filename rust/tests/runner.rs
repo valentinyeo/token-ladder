@@ -571,17 +571,39 @@ fn pools_json_reads_a_pools_wrapper_without_a_timestamp() {
 #[test]
 fn workers_use_capped_scopes_or_fall_back_without_changing_path() {
     use std::os::unix::fs::PermissionsExt;
-    for mode in ["available", "no-bus", "no-version", "disabled", "missing"] {
-        let sandbox = Sandbox::new(&format!("scope-{mode}")).with_config(config(vec![lane(
-            "stub-a",
-            "echo ran >> runs.txt; echo https://github.com/valentinyeo/token-ladder/pull/7",
-        )]));
+    for (mode, has_timeout) in [
+        ("available", true),
+        ("no-bus", true),
+        ("no-version", true),
+        ("disabled", true),
+        ("missing", true),
+        ("available", false),
+        ("no-bus", false),
+        ("no-version", false),
+        ("disabled", false),
+        ("missing", false),
+    ] {
+        let sandbox =
+            Sandbox::new(&format!("scope-{mode}-{has_timeout}")).with_config(config(vec![lane(
+                "stub-a",
+                "echo ran >> runs.txt; echo https://github.com/valentinyeo/token-ladder/pull/7",
+            )]));
         let bin = sandbox.root.join("bin");
         std::fs::create_dir_all(&bin).expect("bin directory");
         std::os::unix::fs::symlink("/bin/bash", bin.join("bash")).expect("bash on PATH");
+        if has_timeout {
+            let path = bin.join("timeout");
+            std::fs::write(
+                &path,
+                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> timeout-calls.txt\nshift 2\nexec \"$@\"\n",
+            )
+            .expect("timeout stub");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable timeout stub");
+        }
         if mode != "missing" {
             let script = format!(
-                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> scope-calls.txt\nif [[ $2 == --version ]]; then {} ; fi\nif [[ ${{!#}} == true ]]; then {} ; fi\nwhile [[ $1 != -- ]]; do shift; done\nshift\nexec \"$@\"\n",
+                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> scope-calls.txt\nif [[ $* == *RuntimeMaxSec* ]]; then exit 1; fi\nif [[ $2 == --version ]]; then {} ; fi\nif [[ ${{!#}} == true ]]; then {} ; fi\nwhile [[ $1 != -- ]]; do shift; done\nshift\nexec \"$@\"\n",
                 if mode == "no-version" { "exit 1" } else { "exit 0" },
                 if mode == "no-bus" { "exit 1" } else { "exit 0" },
             );
@@ -602,9 +624,20 @@ fn workers_use_capped_scopes_or_fall_back_without_changing_path() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(sandbox.worktree_text("runs.txt"), "ran\n", "{mode}");
+        let timeout_calls = sandbox.worktree_text("timeout-calls.txt");
+        if has_timeout {
+            assert!(
+                timeout_calls.starts_with("--kill-after=30 2700 bash -c "),
+                "{mode}: {timeout_calls}"
+            );
+            assert_eq!(timeout_calls.lines().count(), 1, "{mode}: {timeout_calls}");
+        } else {
+            assert!(timeout_calls.is_empty(), "{mode}: {timeout_calls}");
+        }
         let calls = sandbox.worktree_text("scope-calls.txt");
+        assert!(!calls.contains("RuntimeMaxSec"), "{mode}: {calls}");
         if mode == "available" {
-            assert!(calls.contains("--user --scope -p CPUQuota=200% -p MemoryMax=4G -p RuntimeMaxSec=2700 -- bash -c"), "{calls}");
+            assert!(calls.contains("--user --scope -p CPUQuota=200% -p MemoryMax=4G -- bash -c"), "{calls}");
             assert_eq!(calls.lines().count(), 3);
         } else {
             assert!(!calls.contains("-- bash"), "{mode}: {calls}");
