@@ -6,8 +6,8 @@ The program is Rust in `rust/`. `~/.local/bin/token-ladder` and `~/.local/bin/pl
 
 ## Commands
 
-- Build: `python3 -m py_compile bin/check-tests-changed bin/gateway_burn.py bin/tl-checkpoint bin/worker-shims/gh bin/worker-shims/sleep tests/*.py ci/ladder-call ci/ladder-agent ci/ladder-agent-stub-server.py ci/model_families.py ci/lint-direct-model-calls ci/ladder-call-stub-server.py ci/run-verifier ci/verdict.py ci/build-verifier-request.py ci/read-verifier-answer.py ci/regression-selftest.py ci/scan-repos` (no build output; it only checks every Python script parses).
-- Test: `timeout 600 python3 -m unittest discover -s tests` (CI runs this on every push and pull request).
+- Build: `python3 -m py_compile bin/check-tests-changed bin/gateway_burn.py bin/tl-checkpoint tests/*.py ci/ladder-call ci/ladder-agent ci/ladder-agent-stub-server.py ci/model_families.py ci/lint-direct-model-calls ci/ladder-call-stub-server.py ci/run-verifier ci/verdict.py ci/build-verifier-request.py ci/read-verifier-answer.py ci/regression-selftest.py ci/scan-repos` (no build output; it only checks every Python script parses).
+- Test: `timeout 120 python3 -m unittest discover -s tests` (CI runs this on every push and pull request).
 - Rust: `cd rust && timeout 300 cargo test --locked && timeout 300 cargo clippy --locked --all-targets -- -D warnings && timeout 300 cargo build --release` (CI runs test and clippy in the required `rust` check, `.github/workflows/rust.yml`).
 - Ship: Open a PR from a `ceo/<ticket>` branch; the required checks `secret-scan`, `tests`, `no-comments`, `rust` and `pstack-verifier` must be green; `gh pr merge --squash --delete-branch`; then on the primary server `git -C ~/projects/token-ladder pull --ff-only`, `cd ~/projects/token-ladder/rust && cargo build --release` and `systemctl --user daemon-reload` (the live unit points into that checkout). Check it live with `~/.local/bin/token-ladder status`.
 - Diff checks: `bin/check-tests-changed origin/main` (CI runs this).
@@ -18,7 +18,7 @@ The program is Rust in `rust/`. `~/.local/bin/token-ladder` and `~/.local/bin/pl
 
 - `rust/src`: the whole program. `main.rs` (CLI and plan-pick surface), `collect.rs`, `picker.rs`, `runner.rs`, `hooks.rs`, `usage.rs`, `ledger.rs`, `config.rs`, `domain.rs`. Standard library plus `serde`, `serde_json`, `chrono`, `clap`, `ureq`.
 - `rust/tests`: `cli.rs`, `collect.rs`, `runner.rs`, driving the built binary.
-- `bin/`: the remaining Python helpers, `check-tests-changed`, `tl-checkpoint`, `gateway_burn.py`, and `worker-shims/` (`gh`, `sleep` refusals for workers).
+- `bin/`: the remaining Python helpers, `check-tests-changed`, `tl-checkpoint`, `gateway_burn.py`.
 - `config.json`: floor, thresholds, lanes, plans, Codex bonus reset dates.
 - `tools/`: `strip-comments.mjs` (the no-comments check), `pi-lane-pins.mjs` and `pi-commandcode.mjs` (pi worker lane pins).
 - `tests/`: every test file imports `tests/_load.py`, which sets an empty `HOME` first.

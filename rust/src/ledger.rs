@@ -1,8 +1,9 @@
 use crate::config::{parse_stamp, trim_float, Config, LaneSpec, Pools};
 use crate::usage::{
-    bearer, http_get_json, http_get_text, iso_utc, round_to, run_with_timeout, Env,
+    bearer, http_get_json, http_get_text, iso_utc, round_to, run_with_timeout, Env, JsonlCursor,
 };
 use chrono::{DateTime, Datelike, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -145,6 +146,13 @@ pub fn expand(path: &str, env: &Env) -> PathBuf {
 }
 
 pub fn pi_key(env: &Env, provider: &str) -> Result<String, String> {
+    if provider == "vercel-ai-gateway" {
+        if let Ok(key) = std::env::var("AI_GATEWAY_API_KEY") {
+            if !key.trim().is_empty() {
+                return Ok(key.trim().to_string());
+            }
+        }
+    }
     let (program, args) = if provider == "commandcode" {
         if let Ok(key) = std::env::var("COMMANDCODE_API_KEY") {
             if !key.trim().is_empty() {
@@ -184,16 +192,31 @@ pub fn pi_key(env: &Env, provider: &str) -> Result<String, String> {
 fn balance_vercel(env: &Env) -> Result<Value, String> {
     let key = pi_key(env, "vercel-ai-gateway")?;
     let body = http_get_json(&env.endpoints.vercel_credits, &bearer(&key))?;
-    let pass = body
-        .get("token_pass")
-        .ok_or_else(|| "unknown Vercel credits".to_string())?;
-    let remaining = pass
-        .get("remaining")
-        .and_then(Value::as_f64)
+    parse_vercel_credits(&body)
+}
+
+fn parse_vercel_credits(body: &Value) -> Result<Value, String> {
+    let data = body.get("data").unwrap_or(body);
+    let pass = data.get("token_pass");
+    let balance = pass
+        .and_then(|pass| pass.get("remaining"))
+        .or_else(|| data.get("remaining"))
+        .or_else(|| data.get("balance"));
+    let balance = balance.map(|value| value.get("remaining").unwrap_or(value));
+    let remaining = balance
+        .and_then(|value| {
+            value.as_f64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+            })
+        })
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .ok_or_else(|| "unknown Vercel credits".to_string())?;
     Ok(json!({
         "usd": round_to(remaining, 2),
-        "resets_at": pass.get("resets_at").cloned().unwrap_or(Value::Null),
+        "resets_at": pass.and_then(|pass| pass.get("resets_at"))
+            .or_else(|| data.get("resets_at")).cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -637,6 +660,149 @@ fn add_launch(row: &mut Value) {
     }
 }
 
+type MessageIdentity = (String, String, i64);
+
+#[derive(Default, Serialize, Deserialize)]
+struct BurnFile {
+    source: JsonlCursor,
+    caller: Option<String>,
+    by_lane: BTreeMap<String, Value>,
+    by_caller: BTreeMap<String, Value>,
+    seen: BTreeSet<MessageIdentity>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct BurnCursor {
+    start: f64,
+    now: f64,
+    future_at: Option<f64>,
+    files: BTreeMap<PathBuf, BurnFile>,
+}
+
+fn merge_burn_rows(target: &mut BTreeMap<String, Value>, source: &BTreeMap<String, Value>) {
+    for (name, row) in source {
+        let total = target.entry(name.clone()).or_insert_with(empty_burn_row);
+        for key in ["usd", "messages", "unpriced_messages"] {
+            if key == "usd" {
+                if let Some(usd) = row[key].as_f64() {
+                    total[key] = json!(total[key].as_f64().unwrap_or(0.0) + usd);
+                }
+            } else {
+                total[key] =
+                    json!(total[key].as_u64().unwrap_or(0) + row[key].as_u64().unwrap_or(0));
+            }
+        }
+    }
+}
+
+fn update_burn(cache: &mut BurnCursor, paths: &[PathBuf], start: f64, now: f64) -> bool {
+    let mut seen: BTreeMap<MessageIdentity, PathBuf> = cache
+        .files
+        .iter()
+        .flat_map(|(path, file)| file.seen.iter().map(move |id| (id.clone(), path.clone())))
+        .collect();
+    for path in paths {
+        let file = cache.files.entry(path.clone()).or_default();
+        let had_rows = file.source.byte_offset > 0;
+        let mut ordered = true;
+        let reset = file
+            .source
+            .read(path, |row| {
+                if row.get("type").and_then(Value::as_str) == Some("session") {
+                    file.caller = row.get("cwd").and_then(Value::as_str).map(str::to_string);
+                }
+                let Some(message) = row.get("message").filter(|message| message.is_object()) else {
+                    return true;
+                };
+                if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                    return true;
+                }
+                let Some(stamp) = message.get("timestamp").and_then(Value::as_f64) else {
+                    return true;
+                };
+                let at = stamp / 1000.0;
+                if at < start {
+                    return true;
+                }
+                if at > now {
+                    cache.future_at = Some(cache.future_at.map_or(at, |old| old.min(at)));
+                    return true;
+                }
+                let Some(provider) = message.get("provider").and_then(Value::as_str) else {
+                    return true;
+                };
+                if let Some(id) = row.get("id").and_then(Value::as_str) {
+                    let identity = (provider.to_string(), id.to_string(), stamp as i64);
+                    if let Some(owner) = seen.get(&identity) {
+                        if owner > path {
+                            ordered = false;
+                            return false;
+                        }
+                        return true;
+                    }
+                    seen.insert(identity.clone(), path.clone());
+                    file.seen.insert(identity);
+                }
+                let usd = message
+                    .get("usage")
+                    .and_then(|usage| usage.get("cost"))
+                    .and_then(|cost| cost.get("total"))
+                    .and_then(Value::as_f64)
+                    .filter(|usd| usd.is_finite() && *usd >= 0.0);
+                let lane = PROVIDERS
+                    .iter()
+                    .find(|(name, _)| *name == provider)
+                    .map(|(_, lane)| (*lane).to_string())
+                    .unwrap_or_else(|| provider.to_string());
+                add_message(file.by_lane.entry(lane).or_insert_with(empty_burn_row), usd);
+                let caller = file
+                    .caller
+                    .as_deref()
+                    .unwrap_or("unknown caller")
+                    .to_string();
+                add_message(
+                    file.by_caller.entry(caller).or_insert_with(empty_burn_row),
+                    usd,
+                );
+                true
+            })
+            .unwrap_or(false);
+        if !ordered || (reset && had_rows) {
+            return false;
+        }
+    }
+    true
+}
+
+fn burn_cursor(env: &Env, start: f64, now: f64) -> BurnCursor {
+    let path = env.state_file("burn-cursor.json");
+    let mut cache: BurnCursor = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let paths = session_files(env);
+    let invalid = cache.start != start
+        || cache.now > now
+        || cache.future_at.is_some_and(|at| at <= now)
+        || cache.files.iter().any(|(path, file)| {
+            paths.binary_search(path).is_err()
+                || !std::fs::metadata(path).is_ok_and(|meta| file.source.matches(&meta))
+        });
+    if invalid {
+        cache = BurnCursor::default();
+    }
+    if !update_burn(&mut cache, &paths, start, now) {
+        cache = BurnCursor::default();
+        update_burn(&mut cache, &paths, start, now);
+    }
+    cache.start = start;
+    cache.now = now;
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = crate::collect::write_atomic(&path, &bytes);
+    }
+    cache
+}
+
 pub fn burn_report(env: &Env, config: &Config, now: f64) -> Value {
     let start = month_start(now);
     let month = utc_day(start);
@@ -647,57 +813,10 @@ pub fn burn_report(env: &Env, config: &Config, now: f64) -> Value {
         .map(|lane| (lane.lane.clone(), empty_burn_row()))
         .collect();
     let mut by_caller: BTreeMap<String, Value> = BTreeMap::new();
-    let mut seen: BTreeSet<(String, String, i64)> = BTreeSet::new();
-    for path in session_files(env) {
-        let mut caller = "unknown caller".to_string();
-        for row in jsonl_rows(&path) {
-            if row.get("type").and_then(Value::as_str) == Some("session") {
-                caller = row
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown caller")
-                    .to_string();
-            }
-            let Some(message) = row.get("message").filter(|message| message.is_object()) else {
-                continue;
-            };
-            if message.get("role").and_then(Value::as_str) != Some("assistant") {
-                continue;
-            }
-            let Some(stamp) = message.get("timestamp").and_then(Value::as_f64) else {
-                continue;
-            };
-            let at = stamp / 1000.0;
-            if at < start || at > now {
-                continue;
-            }
-            let Some(provider) = message.get("provider").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(id) = row.get("id").and_then(Value::as_str) {
-                let identity = (provider.to_string(), id.to_string(), stamp as i64);
-                if !seen.insert(identity) {
-                    continue;
-                }
-            }
-            let usd = message
-                .get("usage")
-                .and_then(|usage| usage.get("cost"))
-                .and_then(|cost| cost.get("total"))
-                .and_then(Value::as_f64)
-                .filter(|usd| usd.is_finite() && *usd >= 0.0);
-            let lane = PROVIDERS
-                .iter()
-                .find(|(name, _)| *name == provider)
-                .map(|(_, lane)| (*lane).to_string())
-                .unwrap_or_else(|| provider.to_string());
-            let lane_row = by_lane.entry(lane).or_insert_with(empty_burn_row);
-            add_message(lane_row, usd);
-            let caller_row = by_caller
-                .entry(caller.clone())
-                .or_insert_with(empty_burn_row);
-            add_message(caller_row, usd);
-        }
+    let cache = burn_cursor(env, start, now);
+    for file in cache.files.values() {
+        merge_burn_rows(&mut by_lane, &file.by_lane);
+        merge_burn_rows(&mut by_caller, &file.by_caller);
     }
     for row in launch_rows(env) {
         let Some(at) = row.get("at").and_then(Value::as_f64) else {
@@ -935,3 +1054,54 @@ pub fn pace_log_lines(report: &Value) -> Vec<String> {
 
 
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vercel_credits_parse_numeric_string_and_nested_balances() {
+        for body in [
+            json!({"balance": 12.34, "total_used": 9.0}),
+            json!({"balance": "12.34", "total_used": "9.0"}),
+            json!({"remaining": "12.34"}),
+            json!({"balance": {"remaining": "12.34"}}),
+            json!({"data": {"balance": "12.34"}}),
+            json!({"token_pass": {"remaining": 12.34}}),
+            json!({"balance": "99", "token_pass": {"remaining": "12.34"}}),
+        ] {
+            assert_eq!(parse_vercel_credits(&body).unwrap()["usd"], 12.34, "{body}");
+        }
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/gateway-report.json")).unwrap();
+        let credits = parse_vercel_credits(&fixture["credits"]).unwrap();
+        assert_eq!(credits["usd"], 56.44);
+        assert_eq!(credits["resets_at"], "2026-12-05T08:00:00.000Z");
+        assert_eq!(
+            parse_vercel_credits(&json!({"balance": "0"})).unwrap()["usd"],
+            0.0
+        );
+    }
+
+    #[test]
+    fn vercel_credits_reject_missing_invalid_and_nonfinite_balances() {
+        for body in [
+            json!({}),
+            json!(null),
+            json!({"error": "unauthorized"}),
+            json!({"total_used": "12"}),
+            json!({"balance": null}),
+            json!({"balance": "bad"}),
+            json!({"balance": "NaN"}),
+            json!({"balance": "inf"}),
+            json!({"balance": -1}),
+            json!({"balance": 99, "token_pass": {"remaining": "bad"}}),
+        ] {
+            assert_eq!(
+                parse_vercel_credits(&body),
+                Err("unknown Vercel credits".to_string()),
+                "{body}"
+            );
+        }
+    }
+}

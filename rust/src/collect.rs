@@ -971,6 +971,28 @@ fn refresh_due_credits(env: &usage::Env, cfg: &Value, now: f64) {
     let _ = ledger::refresh_credits(env, &source, &due, now);
 }
 
+pub fn append_history(env: &usage::Env, line: &str, now: f64) -> Result<(), String> {
+    use std::io::Write;
+    let path = env.state_file("history.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(format!("{line}\n").as_bytes())
+        .map_err(|error| error.to_string())?;
+    if file.metadata().map_err(|error| error.to_string())?.len() > 10 * 1024 * 1024 {
+        let rows = usage::history_rows(env, now);
+        let mut bytes = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut bytes, &row).map_err(|error| error.to_string())?;
+            bytes.push(b'\n');
+        }
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(())
+}
+
 pub fn collect(request: &CollectRequest<'_>) -> Result<Value, String> {
     let env = request.env;
     let cfg = request.cfg;
@@ -992,7 +1014,7 @@ pub fn collect(request: &CollectRequest<'_>) -> Result<Value, String> {
         other => other,
     };
     let mut accounts = build_accounts(env, cfg, &claude, &codex, now);
-    add_usage_pace(&mut accounts, &usage::history_rows(env), now);
+    add_usage_pace(&mut accounts, &usage::history_rows(env, now), now);
     let pools = current_pools(env, cfg, &claude, &codex, now);
     let resources = record_resources(env, cfg, now);
     let pushed_at = std::fs::read_to_string(env.state_file("last_push_ok"))
@@ -1032,11 +1054,7 @@ pub fn collect(request: &CollectRequest<'_>) -> Result<Value, String> {
     write_state(&status_path, &snapshot)?;
     let record = usage_history_record(&snapshot);
     if let Ok(line) = serde_json::to_string(&record) {
-        let history_path = env.state_file("history.jsonl");
-        let mut text = std::fs::read_to_string(&history_path).unwrap_or_default();
-        text.push_str(&line);
-        text.push('\n');
-        write_atomic(&history_path, text.as_bytes())?;
+        append_history(env, &line, now)?;
     }
     mirror(env, cfg);
     refresh_due_credits(env, cfg, now);

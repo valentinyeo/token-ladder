@@ -1775,9 +1775,104 @@ pub fn read_cloud_envs(env: &Env) -> Value {
         .unwrap_or(Value::Null)
 }
 
-pub fn history_rows(env: &Env) -> Vec<Value> {
-    read_lines(&env.state_file("history.jsonl"))
-        .into_iter()
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .collect()
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JsonlCursor {
+    pub inode: u64,
+    pub device: u64,
+    pub byte_offset: u64,
+}
+
+impl JsonlCursor {
+    #[cfg(unix)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.dev())
+    }
+
+    #[cfg(not(unix))]
+    fn identity(_meta: &std::fs::Metadata) -> (u64, u64) {
+        (0, 0)
+    }
+
+    pub fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        (self.inode, self.device) == Self::identity(meta) && meta.len() >= self.byte_offset
+    }
+
+    pub fn read(
+        &mut self,
+        path: &Path,
+        mut consume: impl FnMut(Value) -> bool,
+    ) -> std::io::Result<bool> {
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let reset = !self.matches(&meta);
+        if reset {
+            self.byte_offset = 0;
+        }
+        (self.inode, self.device) = Self::identity(&meta);
+        file.seek(SeekFrom::Start(self.byte_offset))?;
+        let mut reader = BufReader::new(file.take(meta.len() - self.byte_offset));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = reader.read_until(b'\n', &mut line)?;
+            if bytes == 0 || !line.ends_with(b"\n") {
+                break;
+            }
+            if let Ok(row) = serde_json::from_slice::<Value>(&line) {
+                if !consume(row) {
+                    break;
+                }
+            }
+            self.byte_offset += bytes as u64;
+        }
+        Ok(reset)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct HistoryCursor {
+    source: JsonlCursor,
+    rows: Vec<Value>,
+}
+
+pub fn history_rows(env: &Env, now: f64) -> Vec<Value> {
+    let path = env.state_file("history.jsonl");
+    let cache_path = env.state_file("history-cursor.json");
+    let mut cache: HistoryCursor = std::fs::read(&cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if !std::fs::metadata(&path).is_ok_and(|meta| cache.source.matches(&meta)) {
+        cache = HistoryCursor::default();
+    }
+    let mut appended = Vec::new();
+    if cache
+        .source
+        .read(&path, |row| {
+            appended.push(row);
+            true
+        })
+        .unwrap_or(false)
+    {
+        cache.rows.clear();
+    }
+    cache.rows.extend(appended);
+    let anchor = cache
+        .rows
+        .iter()
+        .filter_map(|row| row.get("ts").and_then(Value::as_f64))
+        .filter(|ts| *ts <= now - 86400.0)
+        .max_by(f64::total_cmp);
+    if let Some(anchor) = anchor {
+        cache.rows.retain(|row| {
+            row.get("ts")
+                .and_then(Value::as_f64)
+                .is_some_and(|ts| ts >= anchor)
+        });
+    }
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = crate::collect::write_atomic(&cache_path, &bytes);
+    }
+    cache.rows
 }
