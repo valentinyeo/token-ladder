@@ -475,7 +475,12 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
                 "rung {rung}: {tier} lane {} ({}){}",
                 lane.lane, why, clause
             );
-            PickResult::lane(lane.lane.clone(), lane.command.clone(), reason, rung_ctx)
+            PickResult::lane(
+                lane.lane.clone(),
+                apply_rung_overrides(&lane.command, rung_lane(ctx.lane.cfg, lane, rung_ctx.rung)),
+                reason,
+                rung_ctx,
+            )
         }
         None => {
             let tier = match rung {
@@ -500,7 +505,7 @@ fn pick_pinned(ctx: &PickContext<'_>, rung_ctx: &RungContext, pinned: &LaneSpec)
     match eligibility {
         LaneEligibility::Ready { reason, .. } => PickResult::lane(
             pinned.lane.clone(),
-            pinned.command.clone(),
+            apply_rung_overrides(&pinned.command, rung_lane(ctx.lane.cfg, pinned, rung_ctx.rung)),
             format!("{source} ({tier}): {reason}"),
             rung_ctx,
         ),
@@ -521,11 +526,55 @@ fn clone_rated<'a>(item: &Rated<'a>) -> Rated<'a> {
     }
 }
 
-pub fn lane_in_rung(cfg: &Config, lane: &LaneSpec, rung: Rung) -> bool {
+pub fn apply_rung_overrides(command: &str, rung_lane: Option<&crate::config::RungLane>) -> String {
+    let Some(rung_lane) = rung_lane else {
+        return command.to_string();
+    };
+    let mut result = String::with_capacity(command.len());
+    let mut next_value = None;
+    for part in command.split_inclusive(char::is_whitespace) {
+        let token = part.trim_end_matches(char::is_whitespace);
+        if token.is_empty() {
+            result.push_str(part);
+            continue;
+        }
+        if let Some(value) = next_value.take() {
+            result.push_str(value);
+        } else {
+            let (flag, inline_value) = token.split_once('=').map_or((token, None), |(flag, value)| {
+                (flag, Some(value))
+            });
+            let replacement = match flag {
+                "--model" => rung_lane.model.as_deref(),
+                "--effort" | "--thinking" => rung_lane.effort.as_deref(),
+                _ => None,
+            };
+            if let Some(value) = replacement {
+                result.push_str(flag);
+                if inline_value.is_some() {
+                    result.push('=');
+                    result.push_str(value);
+                } else {
+                    next_value = Some(value);
+                }
+            } else {
+                result.push_str(token);
+            }
+        }
+        result.push_str(&part[token.len()..]);
+    }
+    result
+}
+
+fn rung_lane<'a>(cfg: &'a Config, lane: &LaneSpec, rung: Rung) -> Option<&'a crate::config::RungLane> {
     cfg.rungs
         .lanes(rung)
         .iter()
-        .any(|item| item.lane.eq_ignore_ascii_case(&lane.lane))
+        .find(|item| item.lane.eq_ignore_ascii_case(&lane.lane))
+}
+
+pub fn lane_in_rung(cfg: &Config, lane: &LaneSpec, rung: Rung) -> bool {
+    rung_lane(cfg, lane, rung).is_some()
 }
 
 pub fn resolve_spec(cfg: &Config, spec: &str) -> Option<LaneSpec> {
@@ -699,6 +748,56 @@ mod tests {
 
     const NOW: i64 = 1_795_783_606;
     const DAY: i64 = 86_400;
+
+    #[test]
+    fn rung_overrides_preserve_flag_names_separators_and_surrounding_text() {
+        let overrides = crate::config::RungLane {
+            model: Some("claude-sonnet-5-5".to_string()),
+            effort: Some("medium".to_string()),
+            ..crate::config::RungLane::default()
+        };
+        for (command, expected) in [
+            ("pi --thinking high", "pi --thinking medium"),
+            ("pi --thinking=high", "pi --thinking=medium"),
+            ("hax --effort=high", "hax --effort=medium"),
+            (
+                "claude --model claude-opus-5-5 --effort high",
+                "claude --model claude-sonnet-5-5 --effort medium",
+            ),
+            ("--model=old", "--model=claude-sonnet-5-5"),
+            (
+                "  pi\t--model\told  --thinking\n high\t</dev/null\n",
+                "  pi\t--model\tclaude-sonnet-5-5  --thinking\n medium\t</dev/null\n",
+            ),
+            ("run codex", "run codex"),
+            (
+                "run --custom-model old --my-model=old --custom-effort high --custom-thinking=high x--model=old",
+                "run --custom-model old --my-model=old --custom-effort high --custom-thinking=high x--model=old",
+            ),
+        ] {
+            assert_eq!(apply_rung_overrides(command, Some(&overrides)), expected);
+        }
+        let low = crate::config::RungLane {
+            effort: Some("low".to_string()),
+            ..crate::config::RungLane::default()
+        };
+        assert_eq!(
+            apply_rung_overrides("pi --thinking medium --model deepseek", Some(&low)),
+            "pi --thinking low --model deepseek"
+        );
+        let model_only = crate::config::RungLane {
+            model: overrides.model.clone(),
+            ..crate::config::RungLane::default()
+        };
+        assert_eq!(
+            apply_rung_overrides("claude --model old --effort high", Some(&model_only)),
+            "claude --model claude-sonnet-5-5 --effort high"
+        );
+        for overrides in [None, Some(&crate::config::RungLane::default())] {
+            let command = "  hax --model=old\t--effort high  ";
+            assert_eq!(apply_rung_overrides(command, overrides), command);
+        }
+    }
 
     fn lane(name: &str, role_hint: &str) -> LaneSpec {
         let (pool, credit, chat_only) = match role_hint {
@@ -1471,6 +1570,19 @@ mod tests {
     }
 
     #[test]
+    fn repo_light_applies_low_thinking_to_workhorses() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        let pools = Pools::from([("opencode".to_string(), credit_lane_pool(0.5))]);
+        let credits = Credits::new();
+        let limits = empty_limits();
+        let ctx = context(&cfg, &pools, &credits, &limits);
+        let result = pick(&ctx, &RungContext::fixed(Rung::Light));
+        assert_eq!(result.plan, "opencode");
+        assert!(result.command.unwrap().contains("--thinking low"));
+    }
+
+    #[test]
     fn repo_heavy_lanes_compete_by_pace_on_hard() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
         let cfg = Config::load(&path).unwrap();
@@ -1488,6 +1600,14 @@ mod tests {
                 .reason
                 .starts_with(&format!("rung hard: heavy lane {expected}")));
             assert!(lane_in_rung(&cfg, &cfg.lane(expected).unwrap(), Rung::Hard));
+            let command = result.command.unwrap();
+            let (flags, author) = if expected == "claude" {
+                ("--model claude-opus-5-5 --effort high", "anthropic/claude-opus-5-5")
+            } else {
+                ("--model=gpt-6.1-sol --effort=high", "openai/gpt-6.1-sol")
+            };
+            assert!(command.contains(flags), "{command}");
+            assert_eq!(crate::runner::author_model(&command).as_deref(), Some(author));
         }
     }
 
@@ -1522,7 +1642,9 @@ mod tests {
         ] {
             pools.insert(key.to_string(), credit_lane_pool(0.7));
             let ctx = context(&cfg, &pools, &credits, &limits);
-            assert_eq!(pick(&ctx, &RungContext::fixed(Rung::Medium)).plan, expected);
+            let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
+            assert_eq!(result.plan, expected);
+            assert!(result.command.unwrap().contains("--thinking medium"));
             pools.get_mut(key).unwrap().state = Some("OFF".to_string());
         }
         for (claude_pace, codex_pace, expected) in [
@@ -1545,6 +1667,14 @@ mod tests {
                     &cfg.lane(expected).unwrap(),
                     Rung::Medium
                 ));
+                let command = result.command.unwrap();
+                let (flags, author) = if expected == "claude" {
+                    ("--model claude-sonnet-5-5 --effort medium", "anthropic/claude-sonnet-5-5")
+                } else {
+                    ("--model=gpt-6.1-sol --effort=medium", "openai/gpt-6.1-sol")
+                };
+                assert!(command.contains(flags), "{command}");
+                assert_eq!(crate::runner::author_model(&command).as_deref(), Some(author));
             }
         }
     }
@@ -1576,6 +1706,13 @@ mod tests {
                     if state == "OFF" {
                         assert!(result.command.is_none());
                         assert!(result.reason.contains("pool OFF"));
+                    } else {
+                        let command = result.command.unwrap();
+                        let flags = match rung {
+                            Rung::Medium => "--model claude-sonnet-5-5 --effort medium",
+                            Rung::Light | Rung::Hard => "--model claude-opus-5-5 --effort high",
+                        };
+                        assert!(command.contains(flags), "{command}");
                     }
                 }
             }
