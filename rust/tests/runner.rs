@@ -430,7 +430,7 @@ fn plan_pick_run_pinned_codex_refuses_off_limited_and_quota_without_fallback() {
 }
 
 #[test]
-fn plan_pick_run_claude_and_anthropic_pins_use_the_configured_command() {
+fn plan_pick_run_claude_and_anthropic_pins_apply_medium_overrides() {
     use std::os::unix::fs::PermissionsExt;
 
     let repo_config: Value = serde_json::from_str(include_str!("../../config.json")).unwrap();
@@ -459,11 +459,11 @@ fn plan_pick_run_claude_and_anthropic_pins_use_the_configured_command() {
                 assert_eq!(sandbox.launches()[0]["lane"], "claude");
                 assert_eq!(
                     sandbox.worktree_text("author.txt"),
-                    "anthropic/claude-opus-5-5"
+                    "anthropic/claude-sonnet-5-5"
                 );
                 let args = sandbox.worktree_text("args.txt");
                 assert!(
-                    args.contains("--model\nclaude-opus-5-5\n--effort\nhigh\n"),
+                    args.contains("--model\nclaude-sonnet-5-5\n--effort\nmedium\n"),
                     "{args}"
                 );
                 assert!(
@@ -472,7 +472,7 @@ fn plan_pick_run_claude_and_anthropic_pins_use_the_configured_command() {
                 );
                 assert!(args.contains("Ticket: VSTA-343"), "{args}");
                 assert!(
-                    args.contains("Author model: anthropic/claude-opus-5-5"),
+                    args.contains("Author model: anthropic/claude-sonnet-5-5"),
                     "{args}"
                 );
             } else {

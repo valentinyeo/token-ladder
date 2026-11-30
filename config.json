@@ -254,10 +254,14 @@
         "lane": "openrouter"
       },
       {
-        "lane": "codex"
+        "lane": "codex",
+        "model": "gpt-6.1-sol",
+        "effort": "medium"
       },
       {
-        "lane": "claude"
+        "lane": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": "medium"
       },
       {
         "lane": "cursor"

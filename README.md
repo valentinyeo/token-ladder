@@ -52,7 +52,7 @@ For the default medium rung, the Cursor lane runs first while its `first_until` 
 | 5 | Codex / Claude | Subscription pools; lowest pace first, below 0.80x |
 | 6 | Cursor | Subscription pool; last after `first_until` |
 
-Claude workers run through `plan-pick --run` using Opus 5.5 at high effort. `--lane claude` and `--lane anthropic` pin that lane when its pool is ON; OFF still refuses. Antigravity remains chat-only.
+Claude workers run through `plan-pick --run` using Sonnet 5.5 at medium effort on `medium` and Opus 5.5 at high effort on `hard`. `--lane claude` and `--lane anthropic` pin that lane when its pool is ON; OFF still refuses. Antigravity remains chat-only.
 
 ### Agent-held lanes
 
@@ -78,9 +78,9 @@ The values are `light`, `medium`, and `hard`. No line means `medium`. Invalid or
 
 `config.json` `rungs` lists allowed lanes in order. Each entry can override `model` and `effort`.
 
-- Light uses DeepSeek Flash lanes and the pinned Vercel GLM 5.3 Flash lane, at low effort.
-- Medium tries workhorses first, then Claude or Codex below 0.80x pace, lowest pace first.
-- Hard allows Codex `gpt-6.1-sol` and Claude `claude-opus-5-5` at high effort, lowest pace first.
+- Light uses DeepSeek Flash lanes and the pinned Vercel GLM 5.3 Flash lane with `low` thinking.
+- Medium tries workhorses with `medium` thinking first, then Codex `gpt-6.1-sol` or Claude `claude-sonnet-5-5` at `medium` effort below 0.80x pace, lowest pace first.
+- Hard allows Codex `gpt-6.1-sol` and Claude `claude-opus-5-5` at `high` effort, lowest pace first.
 
 Pool limits, credit floors, manual skips, and pace apply within each rung. No capacity in light or medium climbs to the next rung. A climbed rung with no free lane falls back to the highest lower rung that has one and says so in one line (`rung hard has no free lane; running at medium`), and the climb stays recorded, so the next run tries the higher rung first. `--run` exits 75 only when no rung has a free lane, meaning wait. Rung picks never use the legacy least-ahead-of-pace fallback or bypass pace through a burn override.
 
