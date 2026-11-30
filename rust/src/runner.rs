@@ -386,7 +386,12 @@ pub fn detect_limit(code: i32, output: &str, empty: bool) -> Option<(LimitKind, 
         .take(40)
     {
         let texts = if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line) {
-            if object.get("outcome").and_then(Value::as_str) == Some("interrupted") {
+            if object.get("outcome").and_then(Value::as_str) == Some("interrupted")
+                || matches!(
+                    object.get("type").and_then(Value::as_str),
+                    Some("tool_call" | "tool_result" | "tool_execution_update" | "turn_start")
+                )
+            {
                 continue;
             }
             let mut messages = Vec::new();
@@ -451,6 +456,15 @@ pub fn detect_limit(code: i32, output: &str, empty: bool) -> Option<(LimitKind, 
                         _ => Some(value.to_string()),
                     }
                 }));
+                for error in std::iter::once(object)
+                    .chain(object.get("error").and_then(Value::as_object))
+                {
+                    for field in ["status", "statusCode", "status_code", "code"] {
+                        if let Some(status @ (402 | 429)) = error.get(field).and_then(Value::as_u64) {
+                            texts.push(format!("status: {status}"));
+                        }
+                    }
+                }
             }
             texts
         } else {
@@ -476,6 +490,14 @@ fn credit_text(text: &str) -> bool {
         "status: 402",
         "status_code: 402",
         "statuscode: 402",
+        "status=402",
+        "status_code=402",
+        "\"status\": 402",
+        "\"code\":402",
+        "\"code\": 402",
+        "\"status\":\"402\"",
+        "\"code\":\"402\"",
+        "402:",
         "\"status\":402",
         "\"statuscode\":402",
         "\"status_code\":402",
@@ -488,6 +510,7 @@ fn credit_text(text: &str) -> bool {
         "insufficient credit",
         "insufficient funds",
         "insufficient quota",
+        "insufficient_quota",
         "out of credit",
         "credit balance",
         "exceeded your current quota",
@@ -507,6 +530,14 @@ fn rate_text(text: &str) -> bool {
         "status: 429",
         "status_code: 429",
         "statuscode: 429",
+        "status=429",
+        "status_code=429",
+        "\"status\": 429",
+        "\"code\":429",
+        "\"code\": 429",
+        "\"status\":\"429\"",
+        "\"code\":\"429\"",
+        "429:",
         "\"status\":429",
         "\"statuscode\":429",
         "\"status_code\":429",
@@ -1499,6 +1530,94 @@ mod tests {
     }
 
     #[test]
+    fn detect_limit_reads_numeric_status_only_errors() {
+        for (status, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
+            for event in [
+                serde_json::json!({"type": "error"}),
+                serde_json::json!({"outcome": "error"}),
+                serde_json::json!({"stopReason": "error"}),
+                serde_json::json!({"stop_reason": "error"}),
+            ] {
+                for field in ["status", "statusCode", "status_code", "code"] {
+                    let mut object = event.clone();
+                    object[field] = serde_json::json!(status);
+                    assert_eq!(
+                        detect_limit(1, &object.to_string(), false),
+                        Some((kind, format!("status: {status}"))),
+                        "{object}"
+                    );
+                    let error = serde_json::json!({field: status});
+                    let object = serde_json::json!({"type": "error", "error": error});
+                    assert_eq!(
+                        detect_limit(1, &object.to_string(), false),
+                        Some((kind, error.to_string())),
+                        "{object}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detect_limit_reads_contextual_status_and_openai_quota_errors() {
+        for (status, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
+            for text in [
+                format!("status={status}"),
+                format!("status_code={status}"),
+                format!("\"status\": {status}"),
+                format!("\"code\":{status}"),
+                format!("\"code\": {status}"),
+                format!("\"status\":\"{status}\""),
+                format!("\"code\":\"{status}\""),
+                format!("{status}: provider rejected request"),
+            ] {
+                assert_eq!(
+                    detect_limit(1, &text, false),
+                    Some((kind, text.clone())),
+                    "{text}"
+                );
+            }
+        }
+        for text in ["insufficient_quota", "You exceeded your current quota"] {
+            assert_eq!(
+                detect_limit(1, text, false),
+                Some((LimitKind::Credit, text.to_string())),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_limit_never_scans_tool_or_turn_start_errors() {
+        for event in [
+            "tool_call",
+            "tool_result",
+            "tool_execution_update",
+            "turn_start",
+        ] {
+            for status in [402, 429] {
+                let object = serde_json::json!({
+                    "type": event,
+                    "outcome": "error",
+                    "stopReason": "error",
+                    "status": status,
+                    "error": {"status": status, "message": format!("{status}: failure")},
+                    "message": format!("status={status}"),
+                });
+                assert_eq!(detect_limit(1, &object.to_string(), false), None, "{object}");
+            }
+        }
+        for line in [
+            r#"{"type":"result","outcome":"interrupted","status":429,"error":{"status":402}}"#,
+            r#"{"type":"error","elapsed_ms":2699402}"#,
+            r#"{"status":429}"#,
+            r#"{"type":"error","status":200,"code":2699402}"#,
+        ] {
+            assert_eq!(detect_limit(1, line, false), None, "{line}");
+        }
+    }
+
+    #[test]
     fn detect_limit_reads_compact_json_status_codes() {
         for (code, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
             for field in ["status", "statusCode", "status_code"] {
@@ -1549,9 +1668,13 @@ mod tests {
             object["error_message"] = serde_json::json!({});
             assert_eq!(detect_limit(1, &object.to_string(), false), None, "{event}");
             object["error"] = Value::String("insufficient balance".to_string());
+            let expected = match event {
+                "tool_call" | "tool_result" | "tool_execution_update" | "turn_start" => None,
+                _ => Some((LimitKind::Credit, "insufficient balance".to_string())),
+            };
             assert_eq!(
                 detect_limit(1, &object.to_string(), false),
-                Some((LimitKind::Credit, "insufficient balance".to_string())),
+                expected,
                 "{event}"
             );
             object["outcome"] = Value::String("interrupted".to_string());
