@@ -1330,6 +1330,16 @@ mod tests {
     }
 
     #[test]
+    fn configured_claude_command_reports_the_anthropic_author_model() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(
+            author_model(&cfg.lane("claude").unwrap().command).as_deref(),
+            Some("anthropic/claude-opus-5-5")
+        );
+    }
+
+    #[test]
     fn limit_kind_separates_credit_rate_and_silence() {
         assert_eq!(
             limit_kind(1, "402 payment required", false),

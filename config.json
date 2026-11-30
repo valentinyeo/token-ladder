@@ -71,6 +71,12 @@
       "command": "~/.local/bin/hax --json --provider=codex --model=gpt-6.1-sol --effort=high --no-session -p \"$(cat brief.txt)\" </dev/null"
     },
     {
+      "lane": "claude",
+      "vendor": "anthropic",
+      "pool": "claude",
+      "command": "~/.local/bin/claude -p --model claude-opus-5-5 --effort high --dangerously-skip-permissions --no-session-persistence --output-format stream-json --verbose \"$(cat brief.txt)\" </dev/null"
+    },
+    {
       "lane": "cursor",
       "vendor": "cursor",
       "pool": "grok",
@@ -82,6 +88,7 @@
     {
       "name": "Claude",
       "vendor": "anthropic",
+      "pool": "claude",
       "included_models": ["Claude Opus 5.5", "Claude Sonnet 5.5", "Claude Haiku 5.5", "Claude Fable"],
       "runs_on": ["local", "cloud"],
       "extra_cost": "none",
@@ -250,6 +257,9 @@
         "lane": "codex"
       },
       {
+        "lane": "claude"
+      },
+      {
         "lane": "cursor"
       }
     ],
@@ -257,6 +267,11 @@
       {
         "lane": "codex",
         "model": "gpt-6.1-sol",
+        "effort": "high"
+      },
+      {
+        "lane": "claude",
+        "model": "claude-opus-5-5",
         "effort": "high"
       }
     ]

@@ -836,6 +836,9 @@ mod tests {
     fn orchestrator_bonus_reset_never_becomes_a_worker_lane() {
         let (cfg, mut pools, credits) = workhorse_stack();
         let mut cfg = cfg;
+        let mut chat = lane("claude", "heavy");
+        chat.chat_only = true;
+        cfg.lanes.push(chat);
         with_bonus(&mut cfg, "claude", 10);
         pools.insert(
             "claude".to_string(),
@@ -951,7 +954,12 @@ mod tests {
 
     #[test]
     fn orchestrator_lanes_are_never_picked_on_any_rung() {
-        let (cfg, pools, credits) = workhorse_stack();
+        let (mut cfg, mut pools, credits) = workhorse_stack();
+        cfg.lanes[0].chat_only = false;
+        pools.get_mut("google").unwrap().chat_only = false;
+        let mut chat = lane("claude", "heavy");
+        chat.chat_only = true;
+        cfg.lanes.push(chat);
         let limits = empty_limits();
         let ctx = context(&cfg, &pools, &credits, &limits);
         for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
@@ -968,7 +976,10 @@ mod tests {
 
     #[test]
     fn lane_ok_refuses_orchestrator_lanes_with_chat_only() {
-        let (cfg, pools, credits) = workhorse_stack();
+        let (mut cfg, pools, credits) = workhorse_stack();
+        let mut chat = lane("claude", "heavy");
+        chat.chat_only = true;
+        cfg.lanes.push(chat);
         let limits = empty_limits();
         let ctx = LaneContext {
             cfg: &cfg,
@@ -984,6 +995,9 @@ mod tests {
         let (allowed, why) = lane_ok(&ctx, "google", None);
         assert!(!allowed);
         assert!(why.contains("chat-only"));
+        let (allowed, why) = lane_ok(&ctx, "claude", None);
+        assert!(!allowed);
+        assert_eq!(why, "claude: chat-only pool, never workers");
         assert!(lane_ok(&ctx, "commandcode", None).0);
         assert!(lane_ok(&ctx, "codex", None).0);
         assert_eq!(
@@ -1208,14 +1222,19 @@ mod tests {
 
     #[test]
     fn pinned_orchestrators_are_still_chat_only() {
-        let (cfg, pools, credits) = workhorse_stack();
+        let (mut cfg, pools, credits) = workhorse_stack();
+        let mut chat = lane("claude", "heavy");
+        chat.chat_only = true;
+        cfg.lanes.push(chat);
         let limits = empty_limits();
         for name in ["antigravity", "claude"] {
             let pinned = resolve_spec(&cfg, name).unwrap();
             let ctx = context(&cfg, &pools, &credits, &limits).pinning(Some(&pinned));
-            let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
-            assert_eq!(result.plan, "none");
-            assert!(result.reason.contains("chat-only pool, never workers"));
+            for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
+                let result = pick(&ctx, &RungContext::fixed(rung));
+                assert_eq!(result.plan, "none");
+                assert!(result.reason.contains("chat-only pool, never workers"));
+            }
         }
     }
 
@@ -1452,6 +1471,118 @@ mod tests {
     }
 
     #[test]
+    fn repo_heavy_lanes_compete_by_pace_on_hard() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        let credits = Credits::new();
+        let limits = empty_limits();
+        for (claude_pace, codex_pace, expected) in [(0.3, 0.6, "claude"), (0.6, 0.3, "codex")] {
+            let pools = Pools::from([
+                ("claude".to_string(), quiet_codex_pool(claude_pace)),
+                ("codex".to_string(), quiet_codex_pool(codex_pace)),
+            ]);
+            let ctx = context(&cfg, &pools, &credits, &limits);
+            let result = pick(&ctx, &RungContext::fixed(Rung::Hard));
+            assert_eq!(result.plan, expected);
+            assert!(result
+                .reason
+                .starts_with(&format!("rung hard: heavy lane {expected}")));
+            assert!(lane_in_rung(&cfg, &cfg.lane(expected).unwrap(), Rung::Hard));
+        }
+    }
+
+    #[test]
+    fn repo_medium_prefers_workhorses_then_the_lowest_pace_heavy_under_the_cap() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        let credits = Credits::new();
+        let limits = empty_limits();
+        let mut pools = Pools::new();
+        for key in [
+            "opencode",
+            "credit:commandcode",
+            "credit:vercel",
+            "credit:openrouter",
+            "grok",
+        ] {
+            pools.insert(
+                key.to_string(),
+                Pool {
+                    state: Some("OFF".to_string()),
+                    ..Pool::default()
+                },
+            );
+        }
+        pools.insert("claude".to_string(), quiet_codex_pool(0.2));
+        pools.insert("codex".to_string(), quiet_codex_pool(0.4));
+        for (key, expected) in [
+            ("credit:commandcode", "commandcode"),
+            ("credit:vercel", "vercel"),
+            ("opencode", "opencode"),
+        ] {
+            pools.insert(key.to_string(), credit_lane_pool(0.7));
+            let ctx = context(&cfg, &pools, &credits, &limits);
+            assert_eq!(pick(&ctx, &RungContext::fixed(Rung::Medium)).plan, expected);
+            pools.get_mut(key).unwrap().state = Some("OFF".to_string());
+        }
+        for (claude_pace, codex_pace, expected) in [
+            (0.3, 0.6, "claude"),
+            (0.6, 0.3, "codex"),
+            (HEAVY_FALLBACK_PACE, HEAVY_FALLBACK_PACE, "none"),
+            (0.9, 0.9, "none"),
+        ] {
+            pools.insert("claude".to_string(), quiet_codex_pool(claude_pace));
+            pools.insert("codex".to_string(), quiet_codex_pool(codex_pace));
+            let ctx = context(&cfg, &pools, &credits, &limits);
+            let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
+            assert_eq!(result.plan, expected);
+            if expected != "none" {
+                assert!(result
+                    .reason
+                    .starts_with(&format!("rung medium: heavy lane {expected}")));
+                assert!(lane_in_rung(
+                    &cfg,
+                    &cfg.lane(expected).unwrap(),
+                    Rung::Medium
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_claude_aliases_are_heavy_and_obey_the_pool_switch() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        let credits = Credits::new();
+        let limits = empty_limits();
+        for state in ["ON", "OFF"] {
+            let pools = Pools::from([(
+                "claude".to_string(),
+                Pool {
+                    state: Some(state.to_string()),
+                    pace_ratio: Some(0.3),
+                    ..Pool::default()
+                },
+            )]);
+            for name in ["claude", "anthropic"] {
+                let pinned = resolve_spec(&cfg, name).unwrap();
+                assert_eq!(pinned.role(), Role::Heavy);
+                assert_eq!(pinned.command, cfg.lane("claude").unwrap().command);
+                let ctx = context(&cfg, &pools, &credits, &limits).pinning(Some(&pinned));
+                assert_eq!(lane_ok(&ctx.lane, name, None).0, state == "ON");
+                for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
+                    let result = pick(&ctx, &RungContext::fixed(rung));
+                    assert_eq!(result.plan, if state == "ON" { "claude" } else { "none" });
+                    if state == "OFF" {
+                        assert!(result.command.is_none());
+                        assert!(result.reason.contains("pool OFF"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn repo_config_drives_a_pick_against_typed_state() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
         let cfg = Config::load(&path).unwrap();
@@ -1518,7 +1649,7 @@ mod tests {
         let ctx = context(&cfg, &pools, &credits, &limits);
         let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
         assert_eq!(result.plan, "commandcode");
-        assert!(!result.reason.contains("claude ("));
+        assert!(result.reason.contains("claude (pool OFF"), "{}", result.reason);
         assert!(result.reason.contains("antigravity (chat-only pool, never workers)"));
         let _ = DAY;
     }

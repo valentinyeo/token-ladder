@@ -5,7 +5,7 @@ use crate::config::{
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub const AGY_REFUSAL: &str = "Token ladder: Antigravity is orchestrator-only (chat-only); never run agy workers. Delegate via plan-pick --run to pi-deepseek or codex.";
+pub const AGY_REFUSAL: &str = "Token ladder: Antigravity is orchestrator-only (chat-only); never run agy workers. Delegate via plan-pick --run to pi-deepseek, codex, or claude.";
 pub const FAST_REFUSAL: &str =
     "Token ladder: fast mode is off; refuse any model id containing 'fast'.";
 pub const BASETEN_REFUSAL: &str = "Token ladder: never Baseten (Valentin 2026-11-19).";

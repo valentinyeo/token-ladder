@@ -234,6 +234,12 @@ fn plan_pick_lane_flag_and_brief_header_pin_codex_even_ahead_of_pace() {
 #[test]
 fn plan_pick_lane_pins_refuse_chat_only_pools_and_unknown_lanes() {
     let home = scratch("lane-pin-refused");
+    write_state(
+        &home,
+        r#"{"pools":{"claude":{"state":"ON","chat_only":true}}}"#,
+        "{}",
+        "{}",
+    );
     let brief = home.join("brief.txt");
     std::fs::write(&brief, "Ticket: VSTA-351\n").unwrap();
     for name in ["antigravity", "claude"] {

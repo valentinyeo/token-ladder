@@ -14,7 +14,7 @@ The systemd user units in `systemd/` run `collect` every five minutes. Copy them
 
 `plan-pick --run` asks the server first: it calls `vps-state --can-launch worker --no-write --brief` before launching a lane. On HOLD it starts nothing, logs lane `server-hold`, prints the vps-state line and exits 75 with the reason, so run it again in a few minutes. A missing binary, a timeout or any other exit never blocks a launch. Plain picks, `--json`, `--claude-helper` and `--lane-ok` skip the check.
 
-`--run` supplies each lane's own `Author model:` line. Before it launches a lane it reads that lane's `--model`, names the family the same way the verifier reads the model name (`deepseek-v4.1-flash` is `deepseek`, `gpt-6.1-sol` is `openai`, `glm-5.3-flash` is `zai`, `gemini-4-neon-high` is `google`, `composer-2.5` is `cursor`), exports `PLAN_PICK_AUTHOR_MODEL=<family>/<model>` for that lane, and appends `Your PR body must contain exactly: Author model: <family>/<model>` to a temporary copy of `brief.txt` that the lane reads. The value follows the lane that actually ran, so a fallback lane declares its own model. After the lane reports a pull request, `plan-pick` reads the body with `gh pr view`, rewrites a wrong or misspelled `Author model:` line, adds a missing one with `gh pr edit`, and prints one line saying what it changed. A body that already carries the exact line is left alone. A lane with no readable `--model` gets no line and says so.
+`--run` supplies each lane's own `Author model:` line. Before it launches a lane it reads that lane's `--model`, names the family the same way the verifier reads the model name (`deepseek-v4.1-flash` is `deepseek`, `gpt-6.1-sol` is `openai`, `glm-5.3-flash` is `zai`, `gemini-4-neon-high` is `google`, `composer-2.5` is `cursor`, `claude-opus-5-5` is `anthropic`), exports `PLAN_PICK_AUTHOR_MODEL=<family>/<model>` for that lane, and appends `Your PR body must contain exactly: Author model: <family>/<model>` to a temporary copy of `brief.txt` that the lane reads. The value follows the lane that actually ran, so a fallback lane declares its own model. After the lane reports a pull request, `plan-pick` reads the body with `gh pr view`, rewrites a wrong or misspelled `Author model:` line, adds a missing one with `gh pr edit`, and prints one line saying what it changed. A body that already carries the exact line is left alone. A lane with no readable `--model` gets no line and says so.
 
 ## What the reader exposes
 
@@ -49,8 +49,10 @@ For the default medium rung, the Cursor lane runs first while its `first_until` 
 | 2 | Vercel Token Pass | Token Pass balance only |
 | 3 | CommandCode GOAT | $10/month; up to $100 Flash/month, $20/5h, $50/week |
 | 4 | OpenRouter | Prepaid credit |
-| 5 | Codex | Subscription pool |
+| 5 | Codex / Claude | Subscription pools; lowest pace first, below 0.80x |
 | 6 | Cursor | Subscription pool; last after `first_until` |
+
+Claude workers run through `plan-pick --run` using Opus 5.5 at high effort. `--lane claude` and `--lane anthropic` pin that lane when its pool is ON; OFF still refuses. Antigravity remains chat-only.
 
 ### Agent-held lanes
 
@@ -77,8 +79,8 @@ The values are `light`, `medium`, and `hard`. No line means `medium`. Invalid or
 `config.json` `rungs` lists allowed lanes in order. Each entry can override `model` and `effort`.
 
 - Light uses DeepSeek Flash lanes and the pinned Vercel GLM 5.3 Flash lane, at low effort.
-- Medium keeps the existing order, including the temporary Cursor priority.
-- Hard allows only Codex `gpt-6.1-sol` at high effort.
+- Medium tries workhorses first, then Claude or Codex below 0.80x pace, lowest pace first.
+- Hard allows Codex `gpt-6.1-sol` and Claude `claude-opus-5-5` at high effort, lowest pace first.
 
 Pool limits, credit floors, manual skips, and pace apply within each rung. No capacity in light or medium climbs to the next rung. A climbed rung with no free lane falls back to the highest lower rung that has one and says so in one line (`rung hard has no free lane; running at medium`), and the climb stays recorded, so the next run tries the higher rung first. `--run` exits 75 only when no rung has a free lane, meaning wait. Rung picks never use the legacy least-ahead-of-pace fallback or bypass pace through a burn override.
 
@@ -104,7 +106,7 @@ Never use Hypertask `brain-*` labels or any ticket difficulty tag to select a ru
 
 Antigravity stays in `plans` and `lanes` for quota tracking, dashboard cards and lane-status checks. Its plan, lane and Google pool are `chat_only`, and no worker rung includes it. Missing or stale pool metadata cannot override the lane's chat-only flag. Reserve, burn and shared-chat settings cannot enable it for workers.
 
-The bash hook refuses `agy --print` and `agy -p` worker launches, including wrapped commands. Delegate through `plan-pick --run` to the configured pi lanes or Codex instead. Read-only `agy /usage`, `agy -p /usage`, version and status commands remain allowed. Prompt usage lines mark Antigravity `(chat-only)`.
+The bash hook refuses `agy --print` and `agy -p` worker launches, including wrapped commands. Delegate through `plan-pick --run` to the configured pi lanes, Codex, or Claude instead. Read-only `agy /usage`, `agy -p /usage`, version and status commands remain allowed. Prompt usage lines mark Antigravity `(chat-only)`.
 
 ### Worker limits
 
@@ -423,13 +425,13 @@ token-ladder reset-add claude 2026-12-01T18:00:00Z --config config.json
 
 `reset-add` validates the ISO-8601 timestamp, drops entries that already expired, writes `config.local.json` atomically, and prints the active resets. `token-ladder status` and `hook-prompt` show them too (`Codex bonus reset in 14h (burn now)`).
 
-A reset inside `reset_burn_hours` (default 36) on a worker lane pushes that lane first on `medium` and `hard`, ahead of the tier order and the pace skip, while the pool is under `reset_use_at_percent` (default 95). Orchestrator pools (Claude, Antigravity) are never picked as workers, so their resets only show up in the lines above.
+A reset inside `reset_burn_hours` (default 36) on a worker lane pushes that lane first on `medium` and `hard`, ahead of the tier order and the pace skip, while the pool is under `reset_use_at_percent` (default 95). Antigravity and any lane or pool marked `chat_only` are never picked as workers. Claude is a heavy worker lane, so its eligible resets can promote it too.
 
 ## Memory constraint (measured 2026-10-10)
 
 The VPS has 94 GB. 28 Claude CLI processes use 10.7 GB (about 380 MB each, up to 690 MB for long sessions). 58 hax and Codex processes use 565 MB in total (about 10 MB each).
 
-So "use more Claude" must never mean "start more Claude processes". Claude mode uses the built-in subagents of an orchestrator that is already running: they live inside that process and start no new one.
+Within an existing chat, Claude mode uses the built-in subagents of an orchestrator that is already running: they live inside that process and start no new one.
 
 ## Two modes
 
@@ -444,7 +446,7 @@ So "use more Claude" must never mean "start more Claude processes". Claude mode 
 | Worker | Sonnet 5.5 | implementation, summaries, multi-file reading |
 | Scout | Haiku 5.5 | lookups, greps, one-fact questions |
 
-Rules in Claude mode: no new `claude` processes, subagents return short summaries (so the orchestrator stays small), Fable stays rare.
+Rules for in-chat helpers in Claude mode: no new `claude` processes, subagents return short summaries (so the orchestrator stays small), Fable stays rare.
 
 Claude mode ends on its own once Claude is back on pace or reaches the 15% floor, and helpers go back to Codex.
 
