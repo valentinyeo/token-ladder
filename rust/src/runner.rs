@@ -253,7 +253,7 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
             );
             return Ok(FAILED_EXIT);
         }
-        if let Some(kind) = limit_kind(attempt.code, &attempt.output, empty) {
+        if let Some((kind, error_line)) = detect_limit(attempt.code, &attempt.output, empty) {
             let hours = kind.hours(request.cfg);
             let why = kind.why();
             let reason = format!("lane {lane_name} {why}");
@@ -264,7 +264,7 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
                 now,
                 why,
                 kind.source(),
-                &attempt.output,
+                &error_line,
             )?;
             let row = launch_row(
                 now,
@@ -359,30 +359,158 @@ pub fn exit_code(code: i32) -> u8 {
 }
 
 pub fn limit_kind(code: i32, output: &str, empty: bool) -> Option<LimitKind> {
+    detect_limit(code, output, empty).map(|(kind, _)| kind)
+}
+
+pub fn detect_limit(code: i32, output: &str, empty: bool) -> Option<(LimitKind, String)> {
+    if matches!(code, 124 | 137 | 143) {
+        return None;
+    }
     if empty {
-        return Some(LimitKind::Silent);
+        return Some((LimitKind::Silent, String::new()));
     }
     if code == 0 {
         return None;
     }
-    let text = output.to_ascii_lowercase();
-    if credit_text(&text) {
-        return Some(LimitKind::Credit);
+    let mut start = output.len().saturating_sub(ERROR_CHARS * 4);
+    if start > 0 && output.as_bytes()[start - 1] != b'\n' {
+        start += output.as_bytes()[start..]
+            .iter()
+            .position(|byte| *byte == b'\n')?
+            + 1;
     }
-    if rate_text(&text) {
-        return Some(LimitKind::Rate);
+    for line in output[start..]
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(40)
+    {
+        let texts = if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line) {
+            if object.get("outcome").and_then(Value::as_str) == Some("interrupted")
+                || matches!(
+                    object.get("type").and_then(Value::as_str),
+                    Some("tool_call" | "tool_result" | "tool_execution_update" | "turn_start")
+                )
+            {
+                continue;
+            }
+            let mut messages = Vec::new();
+            match object.get("type").and_then(Value::as_str) {
+                Some("message_start" | "message_end" | "turn_end") => {
+                    messages.extend(object.get("message"));
+                }
+                Some("agent_end") => {
+                    if let Some(items) = object.get("messages").and_then(Value::as_array) {
+                        messages.extend(items.iter().rev().filter(|message| {
+                            message.get("role").and_then(Value::as_str) == Some("assistant")
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            let messages = messages
+                .into_iter()
+                .filter_map(Value::as_object)
+                .filter(|message| {
+                    ["stopReason", "stop_reason"]
+                        .iter()
+                        .any(|field| message.get(*field).and_then(Value::as_str) == Some("error"))
+                });
+            let mut texts = Vec::new();
+            for (object, top_level) in
+                std::iter::once((&object, true)).chain(messages.map(|message| (message, false)))
+            {
+                let mut error_fields = vec!["error", "errorMessage", "error_message"];
+                if object.get("type").and_then(Value::as_str) == Some("auto_retry_end")
+                    || object.get("success").and_then(Value::as_bool) == Some(false)
+                {
+                    error_fields.extend(["finalError", "final_error"]);
+                }
+                let has_error = error_fields.iter().any(|field| {
+                    object.get(*field).is_some_and(|value| match value {
+                        Value::Null | Value::Bool(false) => false,
+                        Value::String(text) => !text.trim().is_empty(),
+                        Value::Array(items) => !items.is_empty(),
+                        Value::Object(fields) => !fields.is_empty(),
+                        _ => true,
+                    })
+                });
+                if !has_error
+                    && (!top_level
+                        || !["type", "outcome", "stopReason", "stop_reason"]
+                            .iter()
+                            .any(|field| {
+                                object.get(*field).and_then(Value::as_str) == Some("error")
+                            }))
+                {
+                    continue;
+                }
+                if top_level {
+                    error_fields.extend(["message", "detail", "reason"]);
+                }
+                texts.extend(error_fields.iter().filter_map(|field| {
+                    let value = object.get(*field)?;
+                    match value {
+                        Value::String(text) => Some(text.clone()),
+                        _ if *field == "message" => None,
+                        _ => Some(value.to_string()),
+                    }
+                }));
+                for error in std::iter::once(object)
+                    .chain(object.get("error").and_then(Value::as_object))
+                {
+                    for field in ["status", "statusCode", "status_code", "code"] {
+                        if let Some(status @ (402 | 429)) = error.get(field).and_then(Value::as_u64) {
+                            texts.push(format!("status: {status}"));
+                        }
+                    }
+                }
+            }
+            texts
+        } else {
+            vec![line.to_string()]
+        };
+        for error_text in texts {
+            let text = error_text.to_ascii_lowercase();
+            if credit_text(&text) {
+                return Some((LimitKind::Credit, error_text));
+            }
+            if rate_text(&text) {
+                return Some((LimitKind::Rate, error_text));
+            }
+        }
     }
     None
 }
 
 fn credit_text(text: &str) -> bool {
     [
-        "402",
+        "http 402",
+        "status 402",
+        "status: 402",
+        "status_code: 402",
+        "statuscode: 402",
+        "status=402",
+        "status_code=402",
+        "\"status\": 402",
+        "\"code\":402",
+        "\"code\": 402",
+        "\"status\":\"402\"",
+        "\"code\":\"402\"",
+        "402:",
+        "\"status\":402",
+        "\"statuscode\":402",
+        "\"status_code\":402",
+        "code: 402",
+        "error 402",
+        "error: 402",
+        "402 payment",
         "payment required",
         "insufficient balance",
         "insufficient credit",
         "insufficient funds",
         "insufficient quota",
+        "insufficient_quota",
         "out of credit",
         "credit balance",
         "exceeded your current quota",
@@ -397,13 +525,38 @@ fn credit_text(text: &str) -> bool {
 
 fn rate_text(text: &str) -> bool {
     [
-        "429",
+        "http 429",
+        "status 429",
+        "status: 429",
+        "status_code: 429",
+        "statuscode: 429",
+        "status=429",
+        "status_code=429",
+        "\"status\": 429",
+        "\"code\":429",
+        "\"code\": 429",
+        "\"status\":\"429\"",
+        "\"code\":\"429\"",
+        "429:",
+        "\"status\":429",
+        "\"statuscode\":429",
+        "\"status_code\":429",
+        "code: 429",
+        "error 429",
+        "error: 429",
+        "429 too many",
+        "429 rate",
         "too many requests",
         "rate limit",
         "ratelimit",
         "rate-limit",
+        "rate_limit",
         "usage limit",
-        "quota",
+        "quota exceeded",
+        "quota_exceeded",
+        "quota exhausted",
+        "quota limit",
+        "out of quota",
         "resource exhausted",
         "resource_exhausted",
         "limit reached",
@@ -535,7 +688,9 @@ pub fn author_model(command: &str) -> Option<String> {
         }
         let value = after
             .trim_start()
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ':' | '+' | '-' | '_')))
+            .split(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ':' | '+' | '-' | '_'))
+            })
             .next()
             .unwrap_or_default();
         if !value.is_empty() {
@@ -608,7 +763,10 @@ pub fn lane_brief(command: &str, brief: &Path, value: Option<&str>) -> (String, 
         );
         return (command, None);
     }
-    (command.replace(&name, &path.display().to_string()), Some(path))
+    (
+        command.replace(&name, &path.display().to_string()),
+        Some(path),
+    )
 }
 
 fn temp_brief(name: &str) -> PathBuf {
@@ -856,11 +1014,7 @@ fn read_limits(path: &Path) -> Result<Limits, RunnerError> {
         .collect())
 }
 
-pub fn record_attempt(
-    path: &Path,
-    job: &str,
-    record: AttemptRecord,
-) -> Result<(), RunnerError> {
+pub fn record_attempt(path: &Path, job: &str, record: AttemptRecord) -> Result<(), RunnerError> {
     let mut object = read_object(path)?;
     let value = serde_json::to_value(&record).map_err(|source| RunnerError::Parse {
         path: path.display().to_string(),
@@ -870,12 +1024,7 @@ pub fn record_attempt(
     write_object(path, &object)
 }
 
-fn record_no_lane(
-    path: &Path,
-    job: &str,
-    now: f64,
-    rung: &RungContext,
-) -> Result<(), RunnerError> {
+fn record_no_lane(path: &Path, job: &str, now: f64, rung: &RungContext) -> Result<(), RunnerError> {
     let object = read_object(path)?;
     if let Some(prior) = object.get(job).and_then(|value| value.as_object()) {
         if prior.get("failure").and_then(Value::as_str) == Some("work") {
@@ -906,6 +1055,7 @@ pub fn mark_limited(
     error_line: &str,
 ) -> Result<f64, RunnerError> {
     let until = now + hours.max(0.0) * 3600.0;
+    let error_line = error_line.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut object = read_object(path)?;
     object.remove(&format!("{lane}:reason"));
     object.remove(&format!("{lane}:floor"));
@@ -915,7 +1065,7 @@ pub fn mark_limited(
             "until": until,
             "reason": reason.trim(),
             "source": source,
-            "error_line": diagnostic(error_line),
+            "error_line": truncate(&error_line, SUMMARY_CHARS),
         }),
     );
     write_object(path, &object)?;
@@ -1201,6 +1351,419 @@ mod tests {
     }
 
     #[test]
+    fn limit_kind_ignores_local_timeouts_and_signal_kills() {
+        for code in [124, 137, 143] {
+            for output in ["402 payment required", "429 rate limit exceeded"] {
+                assert_eq!(limit_kind(code, output, false), None, "exit {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn detect_limit_distinguishes_empty_timeouts_from_silent_exits() {
+        for code in [124, 137, 143] {
+            assert_eq!(detect_limit(code, "", true), None, "exit {code}");
+        }
+        for code in [0, 1] {
+            assert_eq!(
+                detect_limit(code, "", true),
+                Some((LimitKind::Silent, String::new())),
+                "exit {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn limit_kind_ignores_normal_transcript_events_and_numbers() {
+        for output in [
+            r#"{"type":"result","outcome":"interrupted","elapsed_ms":2699402}"#,
+            r#"{"type":"turn_start"}"#,
+            r#"{"type":"tool_execution_update","toolName":"bash","args":{"command":"CPUQuota=200% timeout 1500 # 402 429"}}"#,
+            r#"{"type":"tool_result","is_error":true,"content":"HTTP 402 Payment Required in unit test fixture"}"#,
+            "CPUQuota=200% elapsed_ms=2699429 call_402 git_429 line 402",
+        ] {
+            assert_eq!(limit_kind(1, output, false), None, "{output}");
+        }
+        let output = format!(
+            "HTTP 402 Payment Required\n{}",
+            "{\"type\":\"turn_end\"}\n".repeat(51)
+        );
+        assert_eq!(limit_kind(1, &output, false), None);
+    }
+
+    #[test]
+    fn detect_limit_returns_the_provider_error_not_the_last_event() {
+        for (line, kind, expected) in [
+            (
+                "402 payment required",
+                LimitKind::Credit,
+                "402 payment required",
+            ),
+            ("HTTP 402", LimitKind::Credit, "HTTP 402"),
+            ("status: 402", LimitKind::Credit, "status: 402"),
+            (
+                "429 rate limit exceeded",
+                LimitKind::Rate,
+                "429 rate limit exceeded",
+            ),
+            ("RESOURCE_EXHAUSTED", LimitKind::Rate, "RESOURCE_EXHAUSTED"),
+            (
+                r#"{"type":"error","error":"insufficient balance"}"#,
+                LimitKind::Credit,
+                "insufficient balance",
+            ),
+            (
+                r#"{"type":"message_end","stopReason":"error","errorMessage":"429 Too Many Requests"}"#,
+                LimitKind::Rate,
+                "429 Too Many Requests",
+            ),
+            (
+                r#"{"type":"result","outcome":"error","message":"Payment Required"}"#,
+                LimitKind::Credit,
+                "Payment Required",
+            ),
+            (
+                r#"{"type":"message_end","stop_reason":"error","error_message":"quota_exceeded"}"#,
+                LimitKind::Rate,
+                "quota_exceeded",
+            ),
+            (
+                r#"{"error":{"message":"insufficient funds"}}"#,
+                LimitKind::Credit,
+                r#"{"message":"insufficient funds"}"#,
+            ),
+        ] {
+            let output = format!("{line}\n{{\"type\":\"turn_start\"}}\n");
+            assert_eq!(
+                detect_limit(1, &output, false),
+                Some((kind, expected.to_string())),
+                "{line}"
+            );
+            assert_eq!(detect_limit(0, &output, false), None);
+        }
+        assert_eq!(
+            detect_limit(0, "", true),
+            Some((LimitKind::Silent, String::new()))
+        );
+        assert_eq!(
+            detect_limit(1, "HTTP 402\nHTTP 429", false),
+            Some((LimitKind::Rate, "HTTP 429".to_string()))
+        );
+    }
+
+    #[test]
+    fn detect_limit_reads_real_pi_provider_errors() {
+        let output = include_str!("../../tests/fixtures/pi-opencode-429.jsonl");
+        let expected = r#"429: {"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}"#;
+        assert_eq!(
+            detect_limit(1, output, false),
+            Some((LimitKind::Rate, expected.to_string()))
+        );
+    }
+
+    #[test]
+    fn detect_limit_reads_nested_pi_errors_without_scanning_tool_output() {
+        for event in ["message_start", "message_end", "turn_end", "agent_end"] {
+            for stop_field in ["stopReason", "stop_reason"] {
+                for error_field in ["errorMessage", "error_message", "error"] {
+                    let mut message = serde_json::json!({
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "HTTP 429"}],
+                    });
+                    message[stop_field] = serde_json::json!("error");
+                    message[error_field] = serde_json::json!("402 Payment Required");
+                    let mut object = serde_json::json!({"type": event});
+                    if event == "agent_end" {
+                        object["messages"] = serde_json::json!([
+                            {"role": "assistant", "stopReason": "error", "errorMessage": "HTTP 429"},
+                            message,
+                            {"role": "assistant", "stopReason": "stop", "content": "HTTP 429"},
+                            {"role": "toolResult", "stopReason": "error", "errorMessage": "HTTP 429"},
+                        ]);
+                    } else {
+                        object["message"] = message;
+                    }
+                    object["toolResults"] = serde_json::json!([{"content": "HTTP 429"}]);
+                    assert_eq!(
+                        detect_limit(1, &object.to_string(), false),
+                        Some((LimitKind::Credit, "402 Payment Required".to_string())),
+                        "{object}"
+                    );
+                }
+            }
+        }
+        for line in [
+            r#"{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":"HTTP 402 Payment Required"},"toolResults":[{"content":"HTTP 402 Payment Required"}]}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"","content":"HTTP 402","args":{"command":"HTTP 402"},"stdout":"HTTP 402"}}"#,
+            r#"{"type":"agent_end","messages":[{"role":"toolResult","stopReason":"error","errorMessage":"HTTP 402"}]}"#,
+            r#"{"type":"turn_end","error":"tool failed","message":{"role":"assistant","stopReason":"stop","content":"HTTP 402"},"toolResults":[{"content":"HTTP 402"}]}"#,
+        ] {
+            assert_eq!(detect_limit(1, line, false), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn detect_limit_reads_final_retry_errors() {
+        for event in [
+            serde_json::json!({"type": "auto_retry_end", "success": false, "attempt": 3}),
+            serde_json::json!({"type": "auto_retry_end"}),
+            serde_json::json!({"success": false}),
+        ] {
+            for field in ["finalError", "final_error"] {
+                let mut object = event.clone();
+                object[field] = serde_json::json!("insufficient balance");
+                assert_eq!(
+                    detect_limit(1, &object.to_string(), false),
+                    Some((LimitKind::Credit, "insufficient balance".to_string())),
+                    "{object}"
+                );
+            }
+        }
+        assert_eq!(
+            detect_limit(
+                1,
+                r#"{"type":"tool_result","success":true,"finalError":"HTTP 402"}"#,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_limit_reads_numeric_status_only_errors() {
+        for (status, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
+            for event in [
+                serde_json::json!({"type": "error"}),
+                serde_json::json!({"outcome": "error"}),
+                serde_json::json!({"stopReason": "error"}),
+                serde_json::json!({"stop_reason": "error"}),
+            ] {
+                for field in ["status", "statusCode", "status_code", "code"] {
+                    let mut object = event.clone();
+                    object[field] = serde_json::json!(status);
+                    assert_eq!(
+                        detect_limit(1, &object.to_string(), false),
+                        Some((kind, format!("status: {status}"))),
+                        "{object}"
+                    );
+                    let error = serde_json::json!({field: status});
+                    let object = serde_json::json!({"type": "error", "error": error});
+                    assert_eq!(
+                        detect_limit(1, &object.to_string(), false),
+                        Some((kind, error.to_string())),
+                        "{object}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detect_limit_reads_contextual_status_and_openai_quota_errors() {
+        for (status, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
+            for text in [
+                format!("status={status}"),
+                format!("status_code={status}"),
+                format!("\"status\": {status}"),
+                format!("\"code\":{status}"),
+                format!("\"code\": {status}"),
+                format!("\"status\":\"{status}\""),
+                format!("\"code\":\"{status}\""),
+                format!("{status}: provider rejected request"),
+            ] {
+                assert_eq!(
+                    detect_limit(1, &text, false),
+                    Some((kind, text.clone())),
+                    "{text}"
+                );
+            }
+        }
+        for text in ["insufficient_quota", "You exceeded your current quota"] {
+            assert_eq!(
+                detect_limit(1, text, false),
+                Some((LimitKind::Credit, text.to_string())),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_limit_never_scans_tool_or_turn_start_errors() {
+        for event in [
+            "tool_call",
+            "tool_result",
+            "tool_execution_update",
+            "turn_start",
+        ] {
+            for status in [402, 429] {
+                let object = serde_json::json!({
+                    "type": event,
+                    "outcome": "error",
+                    "stopReason": "error",
+                    "status": status,
+                    "error": {"status": status, "message": format!("{status}: failure")},
+                    "message": format!("status={status}"),
+                });
+                assert_eq!(detect_limit(1, &object.to_string(), false), None, "{object}");
+            }
+        }
+        for line in [
+            r#"{"type":"result","outcome":"interrupted","status":429,"error":{"status":402}}"#,
+            r#"{"type":"error","elapsed_ms":2699402}"#,
+            r#"{"status":429}"#,
+            r#"{"type":"error","status":200,"code":2699402}"#,
+        ] {
+            assert_eq!(detect_limit(1, line, false), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn detect_limit_reads_compact_json_status_codes() {
+        for (code, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
+            for field in ["status", "statusCode", "status_code"] {
+                let error = serde_json::json!({field: code});
+                let object = serde_json::json!({"type": "error", "error": error});
+                assert_eq!(
+                    detect_limit(1, &object.to_string(), false),
+                    Some((kind, error.to_string())),
+                    "{object}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detect_limit_ignores_transcript_content_even_when_tools_fail() {
+        for event in [
+            "session",
+            "turn_start",
+            "turn_boundary",
+            "turn_end",
+            "turn_usage",
+            "user",
+            "assistant",
+            "tool_call",
+            "tool_result",
+            "tool_execution_start",
+            "tool_execution_update",
+            "tool_execution_end",
+            "message_start",
+            "message_update",
+            "message_end",
+            "agent_start",
+            "agent_end",
+            "agent_settled",
+            "result",
+        ] {
+            let mut object = serde_json::json!({
+                "type": event,
+                "isError": true,
+                "message": "HTTP 402 Payment Required",
+                "content": "429 Too Many Requests",
+                "args": {"command": "CPUQuota=200% HTTP 402"},
+            });
+            assert_eq!(detect_limit(1, &object.to_string(), false), None, "{event}");
+            object["error"] = Value::Null;
+            object["errorMessage"] = Value::String(String::new());
+            object["error_message"] = serde_json::json!({});
+            assert_eq!(detect_limit(1, &object.to_string(), false), None, "{event}");
+            object["error"] = Value::String("insufficient balance".to_string());
+            let expected = match event {
+                "tool_call" | "tool_result" | "tool_execution_update" | "turn_start" => None,
+                _ => Some((LimitKind::Credit, "insufficient balance".to_string())),
+            };
+            assert_eq!(
+                detect_limit(1, &object.to_string(), false),
+                expected,
+                "{event}"
+            );
+            object["outcome"] = Value::String("interrupted".to_string());
+            assert_eq!(detect_limit(1, &object.to_string(), false), None, "{event}");
+        }
+        for line in [
+            r#"{"type":"tool_result","isError":true,"content":"HTTP 402"}"#,
+            r#"{"type":"tool_execution_update","outcome":"error","args":{"command":"HTTP 402"},"stdout":"429 Too Many Requests","message":"pytest failed"}"#,
+            r#"{"type":"tool_call","error":"tool failed","args":{"command":"HTTP 402"}}"#,
+        ] {
+            assert_eq!(detect_limit(1, line, false), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn detect_limit_bounds_the_tail_by_non_empty_lines_and_bytes() {
+        let turns = "{\"type\":\"turn_end\"}\n\n \n";
+        let output = format!("HTTP 402\n{}", turns.repeat(39));
+        assert_eq!(
+            detect_limit(1, &output, false),
+            Some((LimitKind::Credit, "HTTP 402".to_string()))
+        );
+        let output = format!("HTTP 402\n{}", turns.repeat(40));
+        assert_eq!(detect_limit(1, &output, false), None);
+        let output = format!("HTTP 402\n{}\n", "x".repeat(ERROR_CHARS * 4));
+        assert_eq!(detect_limit(1, &output, false), None);
+        let output = format!("{}HTTP 402", "x".repeat(ERROR_CHARS * 4));
+        assert_eq!(detect_limit(1, &output, false), None);
+        let output = format!(
+            "{{\"type\":\"tool_result\",\"content\":\"{}HTTP 402\"}}\n{{\"type\":\"turn_end\"}}",
+            "é".repeat(ERROR_CHARS * 4)
+        );
+        assert_eq!(detect_limit(1, &output, false), None);
+        let output = format!("{}\nHTTP 429\n", "é".repeat(ERROR_CHARS * 4));
+        assert_eq!(
+            detect_limit(1, &output, false),
+            Some((LimitKind::Rate, "HTTP 429".to_string()))
+        );
+    }
+
+    #[test]
+    fn detect_limit_recognizes_contextual_http_and_quota_errors() {
+        for (code, kind) in [(402, LimitKind::Credit), (429, LimitKind::Rate)] {
+            for prefix in [
+                "HTTP",
+                "status",
+                "status:",
+                "status_code:",
+                "statuscode:",
+                "code:",
+                "error",
+                "error:",
+            ] {
+                let text = format!("{prefix} {code}");
+                assert_eq!(
+                    detect_limit(1, &text, false),
+                    Some((kind, text.clone())),
+                    "{text}"
+                );
+            }
+        }
+        for text in [
+            "rate_limit",
+            "quota exceeded",
+            "quota_exceeded",
+            "quota exhausted",
+            "quota limit",
+            "out of quota",
+            "resource exhausted",
+        ] {
+            assert_eq!(
+                detect_limit(1, text, false),
+                Some((LimitKind::Rate, text.to_string())),
+                "{text}"
+            );
+        }
+        for text in [
+            "402",
+            "429",
+            "quota",
+            "CPUQuota=200%",
+            "timestamp 1795429402",
+            "line 402 call_429",
+        ] {
+            assert_eq!(detect_limit(1, text, false), None, "{text}");
+        }
+    }
+
+    #[test]
     fn environment_refusal_reads_every_refusal_shape() {
         assert_eq!(
             environment_refusal("BLOCKED by heavy-local-guard: agy is not a worker").as_deref(),
@@ -1291,8 +1854,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let brief = dir.join("brief.txt");
         std::fs::write(&brief, "Ticket: VSTA-343\n").unwrap();
-        let (command, copy) =
-            lane_brief("cat brief.txt", &brief, Some("deepseek/deepseek-v4.1-flash"));
+        let (command, copy) = lane_brief(
+            "cat brief.txt",
+            &brief,
+            Some("deepseek/deepseek-v4.1-flash"),
+        );
         let copy = copy.unwrap();
         assert!(command.starts_with("export PLAN_PICK_AUTHOR_MODEL=deepseek/deepseek-v4.1-flash; "));
         assert!(command.contains(&copy.display().to_string()));
@@ -1337,13 +1903,59 @@ mod tests {
         assert!(!limits.contains_key("opencode:reason"));
         assert!(limits.contains_key("codex"));
         assert!(!dir.join("limits.json.tmp").exists());
-        set_credit(&credits_path, "opencode", 24.64, 1_795_783_606.0, "screenshot").unwrap();
+        set_credit(
+            &credits_path,
+            "opencode",
+            24.64,
+            1_795_783_606.0,
+            "screenshot",
+        )
+        .unwrap();
         let credits: Value =
             serde_json::from_str(&std::fs::read_to_string(&credits_path).unwrap()).unwrap();
         assert_eq!(credits["opencode"]["usd"], 24.64);
         assert_eq!(credits["opencode"]["source"], "screenshot");
         assert_eq!(credits["vercel"]["usd"], 14.24);
         assert!(!dir.join("lane-credits.json.tmp").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mark_limited_normalizes_and_truncates_the_detected_error_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "token-ladder-runner-detected-error-{}",
+            std::process::id()
+        ));
+        let path = dir.join("limits.json");
+        let expected = format!(
+            "  HTTP 402\n\tPayment   Required  {}\n",
+            "é".repeat(SUMMARY_CHARS)
+        );
+        let output = format!(
+            "{}\n{{\"type\":\"turn_start\"}}",
+            serde_json::json!({"type": "error", "error": expected})
+        );
+        let (kind, error_text) = detect_limit(1, &output, false).unwrap();
+        mark_limited(
+            &path,
+            "stub",
+            kind.hours(&Config::default()),
+            1_795_783_606.0,
+            kind.why(),
+            kind.source(),
+            &error_text,
+        )
+        .unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(error_text, expected);
+        let stored = raw["stub"]["error_line"].as_str().unwrap();
+        let prefix = "HTTP 402 Payment Required ";
+        assert_eq!(
+            stored,
+            format!("{prefix}{}", "é".repeat(SUMMARY_CHARS - prefix.len()))
+        );
+        assert_eq!(stored.chars().count(), SUMMARY_CHARS);
+        assert!(!stored.contains(['\n', '\r', '\t']));
         std::fs::remove_dir_all(&dir).ok();
     }
 
