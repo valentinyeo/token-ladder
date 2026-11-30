@@ -138,8 +138,8 @@ pub fn role_for(lane: &str, chat_only: bool) -> Role {
         return Role::Orchestrator;
     }
     match lane.to_ascii_lowercase().as_str() {
-        "claude" | "antigravity" => Role::Orchestrator,
-        "codex" | "cursor" => Role::Heavy,
+        "antigravity" => Role::Orchestrator,
+        "claude" | "codex" | "cursor" => Role::Heavy,
         "opencode" | "commandcode" | "vercel" | "vercel-zai" | "openrouter" => Role::Workhorse,
         _ => Role::Workhorse,
     }
@@ -1101,6 +1101,7 @@ mod tests {
         assert_eq!(role("vercel"), Role::Workhorse);
         assert_eq!(role("vercel-zai"), Role::Workhorse);
         assert_eq!(role("openrouter"), Role::Workhorse);
+        assert_eq!(role("claude"), Role::Heavy);
         assert_eq!(role("codex"), Role::Heavy);
         assert_eq!(role("cursor"), Role::Heavy);
     }
@@ -1109,7 +1110,9 @@ mod tests {
     fn chat_only_lane_is_an_orchestrator_whatever_its_name() {
         assert_eq!(role_for("antigravity", true), Role::Orchestrator);
         assert_eq!(role_for("some-chat", true), Role::Orchestrator);
-        assert_eq!(role_for("claude", false), Role::Orchestrator);
+        assert_eq!(role_for("antigravity", false), Role::Orchestrator);
+        assert_eq!(role_for("claude", true), Role::Orchestrator);
+        assert_eq!(role_for("claude", false), Role::Heavy);
     }
 
     #[test]
@@ -1118,7 +1121,7 @@ mod tests {
         assert!(config.rungs.configured());
         assert_eq!(config.rungs.lanes(Rung::Hard)[0].lane, "codex");
         assert!(config.rungs.lanes(Rung::Medium).len() >= 5);
-        assert!(config.plan("anthropic").is_some());
+        assert_eq!(config.plan("anthropic").unwrap().pool.as_deref(), Some("claude"));
         assert_eq!(config.loop_interval.base_seconds, 7200);
         assert_eq!(config.codex_credits.floor, Some(10000.0));
     }

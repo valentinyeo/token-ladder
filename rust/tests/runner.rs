@@ -430,10 +430,67 @@ fn plan_pick_run_pinned_codex_refuses_off_limited_and_quota_without_fallback() {
 }
 
 #[test]
+fn plan_pick_run_claude_and_anthropic_pins_use_the_configured_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo_config: Value = serde_json::from_str(include_str!("../../config.json")).unwrap();
+    for name in ["claude", "anthropic"] {
+        for state in ["ON", "OFF"] {
+            let sandbox =
+                Sandbox::new(&format!("pin-{name}-{state}")).with_config(repo_config.clone());
+            let bin = sandbox.home.join(".local/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let stub = bin.join("claude");
+            std::fs::write(
+                &stub,
+                "#!/bin/sh\nprintf '%s\n' \"$@\" > args.txt\nprintf '%s' \"$PLAN_PICK_AUTHOR_MODEL\" > author.txt\necho https://github.com/valentinyeo/token-ladder/pull/7\n",
+            ).unwrap();
+            std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sandbox.write_state(
+                "status.json",
+                &json!({
+                    "pools": {"claude": {"state": state, "pace_ratio": 0.3}}
+                })
+                .to_string(),
+            );
+            let (code, _out, err) = sandbox.run_as_plan_pick(&["--run", "--lane", name]);
+            if state == "ON" {
+                assert_eq!(code, 0, "{name}: {err}");
+                assert_eq!(sandbox.launches()[0]["lane"], "claude");
+                assert_eq!(
+                    sandbox.worktree_text("author.txt"),
+                    "anthropic/claude-opus-5-5"
+                );
+                let args = sandbox.worktree_text("args.txt");
+                assert!(
+                    args.contains("--model\nclaude-opus-5-5\n--effort\nhigh\n"),
+                    "{args}"
+                );
+                assert!(
+                    args.contains("--output-format\nstream-json\n--verbose\n"),
+                    "{args}"
+                );
+                assert!(args.contains("Ticket: VSTA-343"), "{args}");
+                assert!(
+                    args.contains("Author model: anthropic/claude-opus-5-5"),
+                    "{args}"
+                );
+            } else {
+                assert_eq!(code, 75, "{name}: {err}");
+                assert!(err.contains("pool OFF"), "{err}");
+                assert!(sandbox.worktree_text("args.txt").is_empty());
+                assert!(sandbox.launches().last().unwrap()["lane"].is_null());
+            }
+        }
+    }
+}
+
+#[test]
 fn plan_pick_run_pinned_orchestrators_are_refused_as_chat_only() {
     let sandbox = Sandbox::new("pin-chat-only").with_config(config(vec![
         lane("commandcode", "echo commandcode >> ran.txt"),
         lane("antigravity", "echo antigravity >> ran.txt"),
+        json!({"lane": "claude", "chat_only": true, "command": "echo claude >> ran.txt"}),
     ]));
     for name in ["antigravity", "claude"] {
         let (code, _out, err) = sandbox.run_as_plan_pick(&["--run", "--lane", name]);
