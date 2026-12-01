@@ -1,6 +1,6 @@
 # token-ladder
 
-Token Ladder reads subscription usage for Claude, Codex (including `hax`), Grok and Google Antigravity. `orchestrator_lane` protects one chat subscription from workers, defaulting to `antigravity`.
+Token Ladder reads subscription usage for Claude, Codex (including `hax`), Grok and Google Antigravity. `orchestrator_lane` protects one chat subscription from workers. The shipped config selects `antigravity`.
 
 `collect` runs on a timer and writes the state. `pools --json` prints the current pool states for any caller. `grok-set` records a Grok reading. Nothing here chooses a plan, reserves a pool, launches a session or holds a lease: those rules live in `spawn-worker` code and in the valentin-mode skill.
 
@@ -104,7 +104,7 @@ Never use Hypertask `brain-*` labels or any ticket difficulty tag to select a ru
 
 ### Switchable orchestrator subscription
 
-Set top-level `"orchestrator_lane": "antigravity"` in `config.json` to protect the Google subscription for chat. Change it to `"claude"` or `"codex"` to protect that subscription instead and release Antigravity for workers. The setting matches lane names without case sensitivity and ignores surrounding spaces. The protected lane is skipped on every rung, including pinned and burn-first picks. Existing lane, plan and pool `chat_only: true` flags still protect legacy configurations.
+Set top-level `"orchestrator_lane": "antigravity"` in `config.json` to protect the Google subscription for chat. Change it to `"claude"` or `"codex"` to protect that subscription instead and release Antigravity for workers. The setting matches lane names without case sensitivity and ignores surrounding spaces. The protected lane is skipped on every rung, including pinned and burn-first picks. Existing lane, plan and pool `chat_only: true` flags still protect legacy configurations. Omitting or clearing `orchestrator_lane` leaves only those legacy flags active. If the bash hook cannot load config, it retains its default Antigravity protection.
 
 All three subscriptions appear on light, medium and hard. Claude includes Fable, Opus 5.5, Sonnet 5.5 and Haiku 5.5. Codex includes Astra, Sol, Terra and Luna. Antigravity includes Gemini 4 Carbon, Gemini 4 Neon and Gemini 3.8 Flash. Inclusion does not make the strongest models worker defaults; the rung table selects the worker model.
 

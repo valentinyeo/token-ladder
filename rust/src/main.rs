@@ -336,16 +336,16 @@ fn hook_bash() -> ExitCode {
     let Some(payload) = payload else {
         return ExitCode::from(ALLOWED_EXIT);
     };
-    let config = match load_config(None) {
-        Ok(config) => config,
-        Err(error) => return deny(&error),
-    };
     let command = payload
         .get("tool_input")
         .and_then(|input| input.get("command"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    match hooks::bash_refusal_for_orchestrator(command, &env, config.orchestrator_lane_name()) {
+    let refusal = match load_config(None) {
+        Ok(config) => hooks::bash_refusal_for_orchestrator(command, &env, config.orchestrator_lane_name()),
+        Err(_) => hooks::bash_refusal(command, &env),
+    };
+    match refusal {
         Some(reason) => deny(&reason),
         None => ExitCode::from(ALLOWED_EXIT),
     }
