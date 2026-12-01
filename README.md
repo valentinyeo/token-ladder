@@ -10,6 +10,12 @@ Put this checkout's `bin` directory on PATH using your normal shell configuratio
 
 The systemd user units in `systemd/` run `collect` every five minutes. Copy them to `~/.config/systemd/user/`, then `systemctl --user enable --now token-ladder.timer`. `pools` reads the `status.json` that this timer refreshes.
 
+## Updating the live binary
+
+Rust is never built on the shared VPS. Every push to `main` runs `.github/workflows/release-binary.yml`, which builds `cargo build --release --locked` on `ubuntu-22.04` (glibc older than the Ubuntu 24.04 host) and publishes three assets to the rolling GitHub release `latest-linux`: `token-ladder-linux-x86_64`, its `token-ladder-linux-x86_64.sha256` and `release-meta.json` with the commit it was built from. The release notes name the same commit. The workflow can also be started by hand with `workflow_dispatch` on `main`.
+
+`bin/update-binary` installs that build on a host. It downloads the three assets with `gh release download latest-linux -R valentinyeo/token-ladder` into a temporary folder beside the target, checks them with `sha256sum -c`, runs the new binary with `--version`, sets mode 0755 and renames it over `rust/target/release/token-ladder`. The rename is atomic on the same filesystem, so `~/.local/bin/token-ladder`, `~/.local/bin/plan-pick` and running callers see either the old binary or the new one, never a partial file. Any failed step leaves the old binary in place and exits 1. `--target`, `--repo` and `--tag` override the defaults.
+
 ## plan-pick
 
 `plan-pick --run` asks the server first: it calls `vps-state --can-launch worker --no-write --brief` before launching a lane. On HOLD it starts nothing, logs lane `server-hold`, prints the vps-state line and exits 75 with the reason, so run it again in a few minutes. A missing binary, a timeout or any other exit never blocks a launch. Plain picks, `--json`, `--claude-helper` and `--lane-ok` skip the check.
