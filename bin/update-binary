@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ASSET = "token-ladder-linux-x86_64"
+CHECKSUM = f"{ASSET}.sha256"
+META = "release-meta.json"
+DEFAULT_TARGET = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / "token-ladder"
+
+
+class UpdateError(Exception):
+    pass
+
+
+def download(workdir, repo, tag):
+    command = ["gh", "release", "download", tag, "-R", repo, "-D", str(workdir),
+               "-p", ASSET, "-p", CHECKSUM, "-p", META]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise UpdateError(f"gh release download failed: {result.stderr.strip()}")
+    for name in (ASSET, CHECKSUM):
+        if not (workdir / name).is_file():
+            raise UpdateError(f"release {tag} has no {name}")
+
+
+def verify_checksum(workdir):
+    entries = [line.split() for line in (workdir / CHECKSUM).read_text().splitlines() if line.strip()]
+    if len(entries) != 1 or len(entries[0]) != 2 or entries[0][1].lstrip("*") != ASSET:
+        raise UpdateError(f"{CHECKSUM} must list exactly {ASSET}")
+    result = subprocess.run(["sha256sum", "-c", "--strict", CHECKSUM], cwd=workdir, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise UpdateError(f"checksum mismatch: {(result.stdout + result.stderr).strip()}")
+
+
+def verify_runs(binary):
+    try:
+        result = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise UpdateError(f"downloaded binary does not run: {error}") from error
+    if result.returncode != 0:
+        raise UpdateError(f"downloaded binary --version exited {result.returncode}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def commit_of(workdir):
+    try:
+        return json.loads((workdir / META).read_text()).get("commit", "unknown")
+    except (OSError, ValueError, AttributeError):
+        return "unknown"
+
+
+def update(target, repo, tag):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix=".update-binary-", dir=target.parent))
+    try:
+        download(workdir, repo, tag)
+        verify_checksum(workdir)
+        staged = workdir / ASSET
+        os.chmod(staged, 0o755)
+        version = verify_runs(staged)
+        os.replace(staged, target)
+        return version, commit_of(workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Install the latest GitHub-built token-ladder binary in place.")
+    parser.add_argument("--target", type=Path, default=DEFAULT_TARGET)
+    parser.add_argument("--repo", default="valentinyeo/token-ladder")
+    parser.add_argument("--tag", default="latest-linux")
+    args = parser.parse_args(argv)
+    try:
+        version, commit = update(args.target, args.repo, args.tag)
+    except UpdateError as error:
+        print(f"update-binary: {error}; {args.target} left unchanged", file=sys.stderr)
+        return 1
+    print(f"update-binary: installed {version} from commit {commit} at {args.target}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

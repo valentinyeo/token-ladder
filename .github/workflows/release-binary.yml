@@ -1,0 +1,52 @@
+name: Release binary
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release-binary
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'push' || !github.event.deleted)
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build
+        run: cargo build --release --locked
+      - name: Smoke
+        run: ./target/release/token-ladder --version
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          cp target/release/token-ladder ../dist/token-ladder-linux-x86_64
+          cd ../dist
+          chmod 0755 token-ladder-linux-x86_64
+          sha256sum token-ladder-linux-x86_64 > token-ladder-linux-x86_64.sha256
+          printf '{"commit":"%s","run_id":"%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > release-meta.json
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=(token-ladder-linux-x86_64 token-ladder-linux-x86_64.sha256 release-meta.json)
+          notes="Rolling Linux x86_64 build of token-ladder from commit $GITHUB_SHA. Install with bin/update-binary."
+          if gh release view latest-linux >/dev/null 2>&1; then
+            gh release upload latest-linux "${assets[@]}" --clobber
+            gh release edit latest-linux --notes "$notes"
+          else
+            gh release create latest-linux "${assets[@]}" --target "$GITHUB_SHA" --title latest-linux --notes "$notes"
+          fi
