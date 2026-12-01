@@ -206,6 +206,48 @@ fn run_marks_a_quota_lane_limited_and_retries_the_next_lane() {
 }
 
 #[test]
+fn plan_pick_run_cancelled_worker_does_not_fall_back_or_record_a_work_failure() {
+    for (name, command) in [
+        ("empty", "exit 130"),
+        ("rate", "echo '429 rate limit exceeded'; exit 130"),
+        ("credit", "echo '402 payment required'; exit 130"),
+        (
+            "environment",
+            "echo 'BLOCKED by heavy-local-guard: tests must run in CI'; exit 130",
+        ),
+        ("sigint", "kill -s INT $$"),
+    ] {
+        let sandbox = Sandbox::new(&format!("cancelled-{name}")).with_config(config(vec![
+            lane("stub-a", command),
+            lane("stub-b", "echo fallback > fallback.txt; echo launched"),
+        ]));
+        let mut run = sandbox.command(&["--run"]);
+        run.arg0("plan-pick");
+        if name == "sigint" {
+            let bin = sandbox.root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::os::unix::fs::symlink("/bin/bash", bin.join("bash")).unwrap();
+            run.env("PATH", &bin);
+        }
+        let output = run.output().expect("binary runs");
+        assert_eq!(output.status.code(), Some(130), "{name}: {output:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!err.contains("trying the next lane"), "{name}: {err}");
+        assert!(!sandbox.worktree.join("fallback.txt").exists(), "{name}");
+        let launches = sandbox.launches();
+        assert_eq!(launches.len(), 1, "{name}: {launches:?}");
+        assert_eq!(launches[0]["lane"], "stub-a");
+        assert_eq!(launches[0]["outcome"], "cancelled");
+        assert_eq!(launches[0]["exit_code"], 130);
+        assert!(sandbox.limits().get("stub-a").is_none(), "{name}");
+        let attempts = sandbox.attempts();
+        assert_eq!(attempts["ticket:VSTA-343"]["failure"], "cancelled");
+        assert_eq!(attempts["ticket:VSTA-343"]["exit_code"], 130);
+        assert_eq!(attempts["ticket:VSTA-343"]["rung"], "medium");
+    }
+}
+
+#[test]
 fn run_marks_empty_credit_limited_with_the_credit_hours() {
     let sandbox = Sandbox::new("credit-limit").with_config(config(vec![
         lane("stub-a", "echo '402 payment required'; exit 1"),
