@@ -108,7 +108,7 @@ Set top-level `"orchestrator_lane": "antigravity"` in `config.json` to protect t
 
 All three subscriptions appear on light, medium and hard. Claude includes Fable, Opus 5.5, Sonnet 5.5 and Haiku 5.5. Codex includes Astra, Sol, Terra and Luna. Antigravity includes Gemini 4 Carbon, Gemini 4 Neon and Gemini 3.8 Flash. Inclusion does not make the strongest models worker defaults; the rung table selects the worker model.
 
-The bash hook follows the same setting. With Antigravity protected it refuses `agy --print` and `agy -p` workers, but allows `claude -p` and Codex. With Claude protected it refuses `claude -p` / `--print`; with Codex protected it refuses headless `hax --provider=codex` and `codex exec`. Shell wrappers do not bypass protection. Read-only Antigravity `/usage` remains allowed. Delegate workers through `plan-pick --run`. Pool and prompt usage reports mark the protected subscription `(chat-only)`.
+The bash hook follows the same setting. With Antigravity protected it refuses `agy --print` and `agy -p` workers, but allows `claude -p` and Codex. With Claude protected it refuses `claude -p` / `--print`; with Codex protected it refuses headless `hax --provider=codex` and `codex exec`; non-headless interactive commands such as `hax --provider=codex` are intentionally allowed. Shell wrappers do not bypass protection. Read-only Antigravity `/usage` remains allowed. Delegate workers through `plan-pick --run`. Pool and prompt usage reports mark the protected subscription `(chat-only)`.
 
 ### Worker limits
 

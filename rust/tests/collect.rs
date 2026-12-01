@@ -592,12 +592,15 @@ fn burn_and_pace_log_read_the_launch_log() {
     let sandbox = Sandbox::new("burn");
     sandbox.config(sandbox.base_config());
     let stamp = now();
+    let day_start = stamp - stamp.rem_euclid(86400.0);
+    let first = (stamp - 3600.0).max(day_start);
+    let second = (stamp - 600.0).max(day_start);
     sandbox.write(
         ".local/state/token-ladder/launches.jsonl",
         &format!(
             "{}\n{}\n",
-            json!({"at": stamp - 3600.0, "lane": "opencode", "caller": "/tmp/ticket-a", "outcome": "finished"}),
-            json!({"at": stamp - 600.0, "lane": "codex", "caller": "/tmp/ticket-b", "outcome": "limited"})
+            json!({"at": first, "lane": "opencode", "caller": "/tmp/ticket-a", "outcome": "finished"}),
+            json!({"at": second, "lane": "codex", "caller": "/tmp/ticket-b", "outcome": "limited"})
         ),
     );
     sandbox.write(
