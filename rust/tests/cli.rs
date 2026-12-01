@@ -90,6 +90,39 @@ fn hook_bash_denies_nested_antigravity_worker_and_allows_usage() {
 }
 
 #[test]
+fn hook_bash_reads_the_current_orchestrator_and_keeps_a_missing_config_fallback() {
+    let home = scratch("hook-switch");
+    let config = home.join("config.json");
+    for (setting, command, denied) in [
+        (None, "ls", false),
+        (None, "agy --print edit", true),
+        (Some("claude"), "agy --print edit", false),
+        (Some("claude"), "claude -p edit", true),
+        (Some("codex"), "codex exec edit", true),
+        (Some("codex"), "claude -p edit", false),
+    ] {
+        if let Some(setting) = setting {
+            std::fs::write(&config, serde_json::json!({"orchestrator_lane": setting}).to_string()).unwrap();
+        }
+        let mut child = Command::new(binary())
+            .arg("hook-bash")
+            .env("HOME", &home)
+            .env("TOKEN_LADDER_CONFIG", &config)
+            .env("TOKEN_LADDER_LOCAL_CONFIG", home.join("missing-local.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("hook starts");
+        let input = serde_json::json!({"tool_input": {"command": command}}).to_string();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(!output.stdout.is_empty(), denied, "{command}");
+    }
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
 fn hook_agent_denies_fast_models_and_reports_the_off_claude_pool() {
     let home = scratch("hook-agent");
     write_state(
