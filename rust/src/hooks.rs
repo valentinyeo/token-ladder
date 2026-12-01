@@ -281,6 +281,15 @@ fn pinned_glm(words: &[String], models: &[String], providers: &[String]) -> bool
 }
 
 pub fn bash_refusal(cmd: &str, environment: &Env) -> Option<String> {
+    bash_refusal_for_orchestrator(cmd, environment, Some("antigravity"))
+}
+
+pub fn bash_refusal_for_orchestrator(
+    cmd: &str,
+    environment: &Env,
+    orchestrator_lane: Option<&str>,
+) -> Option<String> {
+    let orchestrator = orchestrator_lane.unwrap_or_default().trim().to_ascii_lowercase();
     for (words, assigned) in shell_commands(cmd) {
         let mut env = environment.clone();
         env.extend(assigned);
@@ -304,14 +313,22 @@ pub fn bash_refusal(cmd: &str, environment: &Env) -> Option<String> {
             }
             if has_command {
                 if let Some(inner) = words.get(index) {
-                    if let Some(reason) = bash_refusal(inner, &env) {
+                    if let Some(reason) = bash_refusal_for_orchestrator(inner, &env, orchestrator_lane) {
                         return Some(reason);
                     }
                 }
             }
         }
-        if exe == "agy" && agy_prompts(&words).iter().any(|prompt| prompt != "/usage") {
+        if orchestrator == "antigravity" && exe == "agy" && agy_prompts(&words).iter().any(|prompt| prompt != "/usage") {
             return Some(AGY_REFUSAL.to_string());
+        }
+        let headless = !agy_prompts(&words).is_empty();
+        let codex_worker = (exe == "codex" && words.iter().skip(1).any(|word| matches!(word.as_str(), "exec" | "e")))
+            || (exe == "hax" && headless && flag_values(&words, "--provider", &[]).iter().any(|provider| provider.eq_ignore_ascii_case("codex")));
+        if (orchestrator == "claude" && exe == "claude" && headless)
+            || (orchestrator == "codex" && codex_worker)
+        {
+            return Some(format!("Token ladder: {orchestrator} is the protected orchestrator lane (chat-only); delegate workers via plan-pick --run."));
         }
         if (exe == "cc-deepseek-apikey" || exe == "ccr")
             && env.get("TOKEN_LADDER_DEEPSEEK_OK").map(String::as_str) != Some("1")
@@ -433,7 +450,7 @@ pub fn bonus_reset_note(status: &Status, plan: &str, now: i64) -> Option<String>
     Some(format!("{label} bonus reset in {hours:.0}h"))
 }
 
-fn google_part(pool: Option<&Pool>) -> Option<String> {
+fn google_part(pool: Option<&Pool>, chat_only: bool) -> Option<String> {
     let pool = pool?;
     let gemini = pool.gemini.as_ref();
     let weekly_left = gemini.and_then(|gemini| gemini.weekly_remaining_pct);
@@ -452,7 +469,7 @@ fn google_part(pool: Option<&Pool>) -> Option<String> {
     if pool.estimated {
         part.push_str(" est");
     }
-    if pool.chat_only {
+    if pool.chat_only || chat_only {
         part.push_str(" (chat-only)");
     }
     Some(part)
@@ -505,10 +522,16 @@ pub fn prompt_usage_line(status: &Status, credits: &Credits, now: i64) -> Option
                 let bonus = bonus_reset_note(status, key, now);
                 week_part(label, status.pool(key), week_used, bonus.as_deref())
             }
-            "google" => google_part(status.pool("google")),
+            "google" => google_part(status.pool("google"), config.is_orchestrator_pool("google")),
             other => credit_part(other, credits.get(other)),
         };
-        if let Some(part) = part {
+        if let Some(mut part) = part {
+            if matches!(vendor, "anthropic" | "openai") {
+                let key = if vendor == "anthropic" { "claude" } else { "codex" };
+                if config.is_orchestrator_pool(key) || status.pool(key).is_some_and(|pool| pool.chat_only) {
+                    part.push_str(" (chat-only)");
+                }
+            }
             parts.push(part);
         }
     }
@@ -592,6 +615,30 @@ mod tests {
         assert!(bash_refusal("agy --print /usage", &env()).is_none());
         assert!(bash_refusal("agy /usage", &env()).is_none());
         assert!(bash_refusal("agy --print=/usage", &env()).is_none());
+    }
+
+    #[test]
+    fn worker_refusal_follows_the_protected_subscription_through_shell_wrappers() {
+        for (lane, blocked, allowed) in [
+            ("antigravity", "agy --print edit", "claude -p edit"),
+            ("claude", "claude -p edit", "agy --print edit"),
+            ("codex", "hax --provider=codex -p edit", "agy --print edit"),
+            ("codex", "codex exec edit", "claude -p edit"),
+        ] {
+            for cmd in [blocked.to_string(), format!("env X=1 bash -lc '{blocked}'")] {
+                let reason = bash_refusal_for_orchestrator(&cmd, &env(), Some(lane)).unwrap();
+                assert!(reason.to_ascii_lowercase().contains(lane));
+            }
+            assert!(bash_refusal_for_orchestrator(allowed, &env(), Some(lane)).is_none());
+            assert!(bash_refusal_for_orchestrator("agy --print /usage", &env(), Some(lane)).is_none());
+        }
+        for cmd in ["claude --print=edit", "claude -pedit", "claude --print edit"] {
+            assert!(bash_refusal_for_orchestrator(cmd, &env(), Some(" CLAUDE ")).is_some());
+        }
+        assert!(bash_refusal_for_orchestrator("hax --provider codex --print edit", &env(), Some("codex")).is_some());
+        assert!(bash_refusal_for_orchestrator("hax --provider=codex", &env(), Some("codex")).is_none());
+        assert!(bash_refusal_for_orchestrator("agy --print edit", &env(), None).is_none());
+        assert!(bash_refusal("hax --provider=codex -p edit", &env()).is_none());
     }
 
     #[test]
@@ -820,6 +867,22 @@ mod tests {
         assert!(line.contains("CommandCode 13.3% mo"), "{line}");
         assert!(line.ends_with(". Source: plan-pick --plans."), "{line}");
         assert_eq!(line.matches(" \u{b7} ").count(), 4);
+    }
+
+    #[test]
+    fn usage_marks_the_configured_orchestrator_pool() {
+        let mut status = usage_status();
+        status.pools.get_mut("google").unwrap().chat_only = false;
+        let config = status.config.as_mut().unwrap();
+        config.orchestrator_lane = Some("claude".to_string());
+        config.lanes.push(crate::config::LaneSpec {
+            lane: "claude".to_string(),
+            pool: Some("claude".to_string()),
+            ..crate::config::LaneSpec::default()
+        });
+        let line = prompt_usage_line(&status, &Credits::new(), 1_795_786_800).unwrap();
+        assert!(line.contains("Claude 42% wk (chat-only)"), "{line}");
+        assert!(!line.contains("5h 3% (chat-only)"), "{line}");
     }
 
     #[test]

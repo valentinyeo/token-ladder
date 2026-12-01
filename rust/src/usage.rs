@@ -1132,7 +1132,9 @@ pub fn agy_pool(groups: &AgyGroups, now: f64, cfg: &Value) -> Pool {
     let mut pool = Pool {
         state: Some("unknown".to_string()),
         window_minutes: Some(WEEK_MINUTES),
-        chat_only: true,
+        chat_only: crate::config::Config::parse(&cfg.to_string(), "usage config")
+            .unwrap_or_default()
+            .is_orchestrator_pool("google"),
         shared_with_chats: false,
         estimated: false,
         source: Some("agy /usage".to_string()),
@@ -1306,7 +1308,9 @@ pub fn google_quota_used_up(env: &Env, now: f64) -> Option<Value> {
 pub fn read_google(env: &Env, cfg: &Value, now: f64) -> Pool {
     let mut pool = Pool {
         state: Some("unknown".to_string()),
-        chat_only: true,
+        chat_only: crate::config::Config::parse(&cfg.to_string(), "usage config")
+            .unwrap_or_default()
+            .is_orchestrator_pool("google"),
         shared_with_chats: false,
         unit: Some("local history entries today (UTC)".to_string()),
         source: Some("agy local history timestamps; Antigravity quota unavailable".to_string()),

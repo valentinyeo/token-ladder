@@ -336,7 +336,16 @@ fn hook_bash() -> ExitCode {
     let Some(payload) = payload else {
         return ExitCode::from(ALLOWED_EXIT);
     };
-    match hooks::command_refusal(&payload, &env) {
+    let command = payload
+        .get("tool_input")
+        .and_then(|input| input.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let refusal = match load_config(None) {
+        Ok(config) => hooks::bash_refusal_for_orchestrator(command, &env, config.orchestrator_lane_name()),
+        Err(_) => hooks::bash_refusal(command, &env),
+    };
+    match refusal {
         Some(reason) => deny(&reason),
         None => ExitCode::from(ALLOWED_EXIT),
     }
@@ -455,10 +464,10 @@ fn pools_command(args: &PoolsArgs) -> Result<ExitCode, String> {
     let state = State::load(&state_paths());
     let pools = load_pools(args.pools.as_deref(), &state, &config)?;
     let report = PoolsReport {
-        claude: PoolReport::from(pools.get("claude"), false),
-        codex: PoolReport::from(pools.get("codex"), false),
+        claude: PoolReport::from(pools.get("claude"), config.is_orchestrator_pool("claude")),
+        codex: PoolReport::from(pools.get("codex"), config.is_orchestrator_pool("codex")),
         grok: PoolReport::from(pools.get("grok"), false),
-        google: PoolReport::from(pools.get("google"), true),
+        google: PoolReport::from(pools.get("google"), config.is_orchestrator_pool("google")),
     };
     if args.json {
         let text = serde_json::to_string(&report).map_err(|error| error.to_string())?;
@@ -503,7 +512,7 @@ fn pinned_spec(config: &Config, pin: Option<&LanePin>) -> Result<Option<LaneSpec
         return Ok(None);
     };
     match picker::resolve_spec(config, &pin.spec) {
-        Some(spec) if spec.usable() || spec.role() == token_ladder::Role::Orchestrator => {
+        Some(spec) if spec.usable() || config.is_orchestrator_lane(&spec) => {
             Ok(Some(spec))
         }
         Some(_) => Err(format!(
@@ -545,7 +554,9 @@ fn plans_report(config: &Config, state: &State, pools: &Pools, json: bool) -> Ex
     for plan in &config.plans {
         let pool = plan.pool.as_deref().and_then(|name| pools.get(name));
         let credit = plan.credit.as_deref().and_then(|name| state.credits.get(name));
-        let chat_only = plan.chat_only || pool.is_some_and(|pool| pool.chat_only);
+        let chat_only = plan.chat_only
+            || plan.pool.as_deref().is_some_and(|name| config.is_orchestrator_pool(name))
+            || pool.is_some_and(|pool| pool.chat_only);
         let mut row = serde_json::json!({
             "name": plan.name,
             "vendor": plan.vendor,
@@ -605,11 +616,14 @@ fn plans_report(config: &Config, state: &State, pools: &Pools, json: bool) -> Ex
         if let Some(name) = plan.pool.as_deref() {
             line.push_str(&format!(" Pool: {name}."));
         }
-        if plan.chat_only || pool.is_some_and(|pool| pool.chat_only) {
+        let chat_only = plan.chat_only
+            || plan.pool.as_deref().is_some_and(|name| config.is_orchestrator_pool(name))
+            || pool.is_some_and(|pool| pool.chat_only);
+        if chat_only {
             line.push_str(" Chat-only / orchestrator-only; chat-only pool, never workers.");
         }
         if let Some(pool) = pool {
-            if !plan.chat_only && !pool.chat_only {
+            if !chat_only {
                 match pool.pace_ratio {
                     Some(ratio) => line.push_str(&format!(" Pace: {ratio:.2}x.")),
                     None => line.push_str(" Pace: unknown."),
@@ -1339,7 +1353,7 @@ mod tests {
             &rung,
         );
         assert_eq!(result.plan, "commandcode");
-        let role = config.lane("antigravity").unwrap().role();
+        let role = config.lane_role(&config.lane("antigravity").unwrap());
         assert_eq!(role, Role::Orchestrator);
     }
 

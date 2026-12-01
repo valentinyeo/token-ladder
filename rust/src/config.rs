@@ -138,8 +138,7 @@ pub fn role_for(lane: &str, chat_only: bool) -> Role {
         return Role::Orchestrator;
     }
     match lane.to_ascii_lowercase().as_str() {
-        "antigravity" => Role::Orchestrator,
-        "claude" | "codex" | "cursor" => Role::Heavy,
+        "antigravity" | "claude" | "codex" | "cursor" => Role::Heavy,
         "opencode" | "commandcode" | "vercel" | "vercel-zai" | "openrouter" => Role::Workhorse,
         _ => Role::Workhorse,
     }
@@ -342,6 +341,8 @@ pub struct CodexCredits {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
+    pub orchestrator_lane: Option<String>,
+    #[serde(default)]
     pub lanes: Vec<LaneSpec>,
     #[serde(default)]
     pub rungs: RungTable,
@@ -426,6 +427,7 @@ fn default_credit_limited_hours() -> f64 {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            orchestrator_lane: None,
             lanes: Vec::new(),
             rungs: RungTable::default(),
             plans: Vec::new(),
@@ -451,6 +453,32 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn orchestrator_lane_name(&self) -> Option<&str> {
+        self.orchestrator_lane
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    pub fn is_orchestrator_lane(&self, lane: &LaneSpec) -> bool {
+        lane.chat_only
+            || self.orchestrator_lane_name().is_some_and(|name| name.eq_ignore_ascii_case(&lane.lane))
+    }
+
+    pub fn is_orchestrator_pool(&self, pool: &str) -> bool {
+        self.lanes.iter().any(|lane| {
+            lane.pool.as_deref() == Some(pool) && self.is_orchestrator_lane(lane)
+        }) || self.plans.iter().any(|plan| plan.pool.as_deref() == Some(pool) && plan.chat_only)
+    }
+
+    pub fn lane_role(&self, lane: &LaneSpec) -> Role {
+        if self.is_orchestrator_lane(lane) {
+            Role::Orchestrator
+        } else {
+            lane.role()
+        }
+    }
+
     pub fn parse(text: &str, path: &str) -> Result<Self, ConfigError> {
         serde_json::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_string(),
@@ -1094,7 +1122,7 @@ mod tests {
     #[test]
     fn repo_config_assigns_each_lane_its_role() {
         let config = repo_config();
-        let role = |name: &str| config.lane(name).unwrap().role();
+        let role = |name: &str| config.lane_role(&config.lane(name).unwrap());
         assert_eq!(role("antigravity"), Role::Orchestrator);
         assert_eq!(role("opencode"), Role::Workhorse);
         assert_eq!(role("commandcode"), Role::Workhorse);
@@ -1110,9 +1138,32 @@ mod tests {
     fn chat_only_lane_is_an_orchestrator_whatever_its_name() {
         assert_eq!(role_for("antigravity", true), Role::Orchestrator);
         assert_eq!(role_for("some-chat", true), Role::Orchestrator);
-        assert_eq!(role_for("antigravity", false), Role::Orchestrator);
+        assert_eq!(role_for("antigravity", false), Role::Heavy);
         assert_eq!(role_for("claude", true), Role::Orchestrator);
         assert_eq!(role_for("claude", false), Role::Heavy);
+    }
+
+    #[test]
+    fn orchestrator_setting_switches_roles_and_pools_without_legacy_flags() {
+        let mut config = repo_config();
+        assert_eq!(config.orchestrator_lane_name(), Some("antigravity"));
+        for protected in ["antigravity", "claude", "codex"] {
+            config.orchestrator_lane = Some(format!("  {}  ", protected.to_ascii_uppercase()));
+            for (name, pool) in [("antigravity", "google"), ("claude", "claude"), ("codex", "codex")] {
+                let lane = config.lane(name).unwrap();
+                assert!(!lane.chat_only);
+                assert_eq!(config.is_orchestrator_lane(&lane), name == protected);
+                assert_eq!(config.is_orchestrator_pool(pool), name == protected);
+                assert_eq!(config.lane_role(&lane), if name == protected { Role::Orchestrator } else { Role::Heavy });
+            }
+        }
+        config.orchestrator_lane = Some("  ".to_string());
+        assert_eq!(config.orchestrator_lane_name(), None);
+        config.lanes[0].chat_only = true;
+        assert!(config.is_orchestrator_lane(&config.lanes[0]));
+        assert!(config.is_orchestrator_pool("opencode"));
+        config.plans[0].chat_only = true;
+        assert!(config.is_orchestrator_pool("claude"));
     }
 
     #[test]
