@@ -48,6 +48,19 @@ def verify_runs(binary):
     return result.stdout.strip()
 
 
+def verify_finds_config(binary, home):
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("TOKEN_LADDER_CONFIG", "TOKEN_LADDER_LOCAL_CONFIG", "TOKEN_LADDER_ROOT")}
+    env["HOME"] = str(home)
+    try:
+        result = subprocess.run([str(binary), "pools", "--json"], capture_output=True, text=True,
+                                timeout=30, env=env)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise UpdateError(f"downloaded binary does not run: {error}") from error
+    if result.returncode != 0:
+        raise UpdateError(f"downloaded binary cannot find config.json from its own path: {result.stderr.strip()}")
+
+
 def commit_of(workdir):
     try:
         return json.loads((workdir / META).read_text()).get("commit", "unknown")
@@ -64,6 +77,8 @@ def update(target, repo, tag):
         staged = workdir / ASSET
         os.chmod(staged, 0o755)
         version = verify_runs(staged)
+        if any((parent / "config.json").is_file() for parent in target.resolve().parents):
+            verify_finds_config(staged, workdir)
         os.replace(staged, target)
         return version, commit_of(workdir)
     finally:

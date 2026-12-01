@@ -1060,17 +1060,37 @@ pub fn merge_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
     }
 }
 
+pub fn find_config_in_ancestors(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .map(|dir| dir.join("config.json"))
+        .find(|path| path.is_file())
+}
+
+pub fn config_beside_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    find_config_in_ancestors(exe.parent()?)
+}
+
 pub fn config_path() -> PathBuf {
-    match std::env::var_os("TOKEN_LADDER_CONFIG") {
-        Some(value) => PathBuf::from(value),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json"),
+    if let Some(value) = std::env::var_os("TOKEN_LADDER_CONFIG") {
+        return PathBuf::from(value);
     }
+    let from_root =
+        std::env::var_os("TOKEN_LADDER_ROOT").map(|root| PathBuf::from(root).join("config.json"));
+    let from_home = home_dir().join("projects/token-ladder/config.json");
+    from_root
+        .filter(|path| path.is_file())
+        .or_else(config_beside_exe)
+        .or_else(|| Some(from_home).filter(|path| path.is_file()))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json"))
 }
 
 pub fn local_config_path() -> Option<PathBuf> {
     match std::env::var_os("TOKEN_LADDER_LOCAL_CONFIG") {
         Some(value) => Some(PathBuf::from(value)),
-        None => Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.local.json")),
+        None => Some(config_path().with_file_name("config.local.json")),
     }
 }
 
@@ -1382,5 +1402,27 @@ mod tests {
         assert_eq!(parse_stamp("2026-11-24T23:59:00Z"), Some(1795564740));
         assert_eq!(parse_stamp("not a date"), None);
         assert_eq!(iso_stamp(1796457600), "2026-12-05T08:00:00Z");
+    }
+
+    #[test]
+    fn config_is_found_above_a_release_build_and_a_local_bin() {
+        let root =
+            std::env::temp_dir().join(format!("token-ladder-rust-exe-{}", std::process::id()));
+        let checkout = root.join("projects/token-ladder");
+        let release = checkout.join("rust/target/release");
+        let local_bin = root.join(".local/bin");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::write(checkout.join("config.json"), "{}").unwrap();
+        std::fs::write(root.join(".local/config.json"), "{}").unwrap();
+        assert_eq!(find_config_in_ancestors(&release), Some(checkout.join("config.json")));
+        assert_eq!(find_config_in_ancestors(&local_bin), Some(root.join(".local/config.json")));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn local_config_sits_beside_the_resolved_config() {
+        let beside = config_path().with_file_name("config.local.json");
+        assert_eq!(local_config_path(), Some(beside));
     }
 }

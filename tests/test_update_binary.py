@@ -109,6 +109,40 @@ class UpdateBinaryTests(unittest.TestCase):
         self.assertIn("--version exited 3", result.stderr)
         self.assert_untouched()
 
+    def test_staged_binary_must_find_config_from_its_own_path(self):
+        config = self.root / "checkout" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text("{}")
+        smoke = self.root / "smoke.log"
+        self.env.update(SMOKE_LOG=str(smoke), TOKEN_LADDER_CONFIG="/nowhere/config.json",
+                        TOKEN_LADDER_ROOT="/nowhere")
+        self.publish('#!/bin/sh\n'
+                     'if [ "$1" = pools ]; then echo "$* config=${TOKEN_LADDER_CONFIG:-unset} '
+                     'root=${TOKEN_LADDER_ROOT:-unset}" > "$SMOKE_LOG"; fi\n'
+                     'echo token-ladder 9.9.9\n')
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(smoke.read_text(), "pools --json config=unset root=unset\n")
+
+    def test_binary_that_cannot_find_config_leaves_target_untouched(self):
+        self.install_old()
+        (self.root / "checkout" / "config.json").write_text("{}")
+        self.publish('#!/bin/sh\n'
+                     'if [ "$1" = pools ]; then echo "cannot read /home/runner/config.json" >&2; exit 1; fi\n'
+                     'echo token-ladder 9.9.9\n')
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot find config.json", result.stderr)
+        self.assertIn("/home/runner/config.json", result.stderr)
+        self.assert_untouched()
+
+    def test_config_check_is_skipped_without_a_config_above_target(self):
+        self.install_old()
+        self.publish('#!/bin/sh\nif [ "$1" = pools ]; then exit 1; fi\necho token-ladder 9.9.9\n')
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("token-ladder 9.9.9", result.stdout)
+
     def test_download_failure_leaves_target_untouched(self):
         self.install_old()
         self.env["STUB_GH_FAIL"] = "1"

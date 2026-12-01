@@ -1,5 +1,6 @@
 use crate::config::{
-    iso_stamp, parse_stamp, Config, Credits, LaneSpec, Limits, Pools, StatePaths, Status,
+    config_beside_exe, iso_stamp, parse_stamp, Config, Credits, LaneSpec, Limits, Pools, StatePaths,
+    Status,
 };
 use crate::domain::{Rung, RungContext, RUNGS};
 use crate::picker::{self, PickContext};
@@ -801,6 +802,9 @@ pub fn repo_root() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(root) = std::env::var_os("TOKEN_LADDER_ROOT") {
         candidates.push(PathBuf::from(root));
+    }
+    if let Some(dir) = config_beside_exe().as_deref().and_then(Path::parent) {
+        candidates.push(dir.to_path_buf());
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
     if let Ok(cwd) = std::env::current_dir() {
