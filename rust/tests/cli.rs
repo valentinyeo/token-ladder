@@ -203,6 +203,25 @@ fn pools_json_reads_typed_state_without_a_network_call() {
 }
 
 #[test]
+fn version_and_help_exit_zero_with_their_text() {
+    let home = scratch("version-help");
+    for (args, needle) in [
+        (vec!["--version"], "token-ladder "),
+        (vec!["--help"], "Token Ladder: pool state"),
+    ] {
+        let (code, out, err) = run(&home, &args, "");
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(out.contains(needle), "{args:?}: {out}");
+    }
+    let (code, out, err) = run_as(&home, "plan-pick", &["--version"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("plan-pick "), "{out}");
+    let (code, _, err) = run(&home, &["--nope"], "");
+    assert_eq!(code, 1, "{err}");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
 fn plan_pick_name_dispatches_the_pick_surface() {
     let home = scratch("plan-pick");
     let brief = home.join("brief.txt");
