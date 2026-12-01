@@ -1045,7 +1045,7 @@ fn plan_pick(rest: Vec<String>) -> ExitCode {
         Ok(cli) => cli.args,
         Err(error) => {
             let _ = error.print();
-            return ExitCode::from(FAILED_EXIT);
+            return clap_exit(&error);
         }
     };
     if args.cloud && args.lane_ok.is_none() {
@@ -1088,9 +1088,16 @@ fn dispatch() -> ExitCode {
         },
         Err(error) => {
             let _ = error.print();
-            ExitCode::from(FAILED_EXIT)
+            clap_exit(&error)
         }
     }
+}
+
+fn clap_exit(error: &clap::Error) -> ExitCode {
+    if error.exit_code() == 0 {
+        return ExitCode::SUCCESS;
+    }
+    ExitCode::from(FAILED_EXIT)
 }
 
 fn main() -> ExitCode {
