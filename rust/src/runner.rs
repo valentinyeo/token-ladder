@@ -159,6 +159,9 @@ pub struct Attempt {
 }
 
 pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
+    if let Some(home) = std::env::var_os("HOME") {
+        prepend_worker_rules(&request.brief, Path::new(&home))?;
+    }
     let brief_text = std::fs::read_to_string(&request.brief).unwrap_or_default();
     let job = job_key(&brief_text);
     let attempts = read_attempts(&request.paths.rung_attempts())?;
@@ -752,6 +755,37 @@ pub fn model_family(model: &str) -> Option<&'static str> {
     None
 }
 
+fn prepend_worker_rules(brief: &Path, home: &Path) -> Result<(), RunnerError> {
+    let text = match std::fs::read_to_string(brief) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(RunnerError::Read { path: brief.display().to_string(), source }),
+    };
+    if text.contains("poteto-mode/worker.md") {
+        return Ok(());
+    }
+    let gemini = home.join(".gemini/config/plugins/pstack/skills/poteto-mode/worker.md");
+    let worker = if gemini.is_file() {
+        Some(gemini)
+    } else {
+        let cache = home.join(".claude/plugins/cache/cursor-plugins/pstack");
+        let mut versions: Vec<PathBuf> = std::fs::read_dir(cache)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("skills/poteto-mode/worker.md"))
+            .filter(|path| path.is_file())
+            .collect();
+        versions.sort();
+        versions.pop()
+    };
+    if let Some(worker) = worker {
+        std::fs::write(brief, format!("Read {} before anything else.\n\n{text}", worker.display()))
+            .map_err(|source| RunnerError::Write { path: brief.display().to_string(), source })?;
+    }
+    Ok(())
+}
+
 pub fn lane_brief(command: &str, brief: &Path, value: Option<&str>) -> (String, Option<PathBuf>) {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return (command.to_string(), None);
@@ -864,8 +898,12 @@ fn worker_command(command: &str) -> Command {
     for name in REMOVED_NAMES {
         worker.env_remove(name);
     }
+    let detached = std::env::var(WORKER_MARKER).as_deref() == Ok("1");
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().to_string();
+        if detached && matches!(name.as_str(), "MULTIBOT_SESSION_ID" | "MULTIBOT_BIN") {
+            continue;
+        }
         if REMOVED_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -1288,6 +1326,44 @@ fn with_seconds(text: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_rules_prepend_once_from_either_pstack_installation() {
+        let root = std::env::temp_dir().join(format!("plan-pick-worker-rules-{}", std::process::id()));
+        for install in [
+            ".gemini/config/plugins/pstack/skills/poteto-mode/worker.md",
+            ".claude/plugins/cache/cursor-plugins/pstack/0.15.43/skills/poteto-mode/worker.md",
+        ] {
+            let home = root.join(if install.starts_with(".gemini") { "gemini" } else { "claude" });
+            let worker = home.join(install);
+            std::fs::create_dir_all(worker.parent().unwrap()).unwrap();
+            std::fs::write(&worker, "worker rules").unwrap();
+            let brief = home.join("brief.txt");
+            std::fs::write(&brief, "Ticket: VSTA-379\nRung: hard\n").unwrap();
+            prepend_worker_rules(&brief, &home).unwrap();
+            let expected = format!("Read {} before anything else.\n\nTicket: VSTA-379\nRung: hard\n", worker.display());
+            assert_eq!(std::fs::read_to_string(&brief).unwrap(), expected);
+            prepend_worker_rules(&brief, &home).unwrap();
+            assert_eq!(std::fs::read_to_string(&brief).unwrap(), expected);
+            std::fs::write(&brief, "Read /another/pstack/skills/poteto-mode/worker.md before anything else.\n").unwrap();
+            prepend_worker_rules(&brief, &home).unwrap();
+            assert_eq!(std::fs::read_to_string(&brief).unwrap(), "Read /another/pstack/skills/poteto-mode/worker.md before anything else.\n");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn worker_rules_are_a_noop_without_pstack_or_a_brief() {
+        let root = std::env::temp_dir().join(format!("plan-pick-no-worker-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let brief = root.join("brief.txt");
+        prepend_worker_rules(&brief, &root).unwrap();
+        assert!(!brief.exists());
+        std::fs::write(&brief, "original brief\n").unwrap();
+        prepend_worker_rules(&brief, &root).unwrap();
+        assert_eq!(std::fs::read_to_string(&brief).unwrap(), "original brief\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn worker_wrapper_preserves_output_quoting_and_exit_status() {

@@ -119,6 +119,21 @@ struct PickArgs {
     claude_helper: bool,
     #[arg(long = "run")]
     run: bool,
+    #[arg(long, conflicts_with_all = [
+        "plans", "lane_ok", "cloud", "loop_interval", "claude_helper", "limited",
+        "set_credit", "read_credits", "opencode_usage_export", "burn", "pace_log",
+    ])]
+    detached: bool,
+    #[arg(long, requires = "detached", value_name = "NAME")]
+    unit: Option<String>,
+    #[arg(long, requires = "detached", value_name = "PATH")]
+    log: Option<PathBuf>,
+    #[arg(long, requires = "detached", value_name = "SECS")]
+    timeout: Option<u64>,
+    #[arg(long, requires = "detached", value_name = "KEY")]
+    ticket: Option<String>,
+    #[arg(long, requires = "detached", value_name = "ID")]
+    notify_session: Option<String>,
     #[arg(long, value_name = "LANE")]
     limited: Option<String>,
     #[arg(long, value_name = "LANE_USD", num_args = 2)]
@@ -726,6 +741,126 @@ fn set_credit_command(
     Ok(ExitCode::from(ALLOWED_EXIT))
 }
 
+struct DetachedLaunch {
+    unit: String,
+    log: PathBuf,
+    command: std::process::Command,
+}
+
+impl DetachedLaunch {
+    fn new(
+        args: &PickArgs,
+        cwd: &Path,
+        executable: &Path,
+        env: &std::collections::BTreeMap<String, String>,
+        now: i64,
+    ) -> Self {
+        let label = args.ticket.as_deref().unwrap_or_else(|| {
+            cwd.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("worker")
+        });
+        let safe_label: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let unit = args.unit.clone()
+            .unwrap_or_else(|| format!("plan-pick-{safe_label}-{now}"));
+        let log = args.log.clone()
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/plan-pick-{unit}.log")));
+        let session = args.notify_session.as_ref()
+            .or_else(|| env.get("MULTIBOT_SESSION_ID"));
+        let multibot = env.get("MULTIBOT_BIN").map(PathBuf::from).or_else(|| {
+            env.get("HOME")
+                .map(|home| PathBuf::from(home).join(".multibot/multibotd"))
+        });
+        let mut command = std::process::Command::new("systemd-run");
+        command
+            .args(["--user", "--no-block", "--quiet", "--expand-environment=no"])
+            .arg(format!("--unit={unit}"))
+            .arg(format!("--working-directory={}", cwd.display()))
+            .arg("--setenv=PLAN_PICK_WORKER=1");
+        if let Some(session) = session {
+            command.arg(format!("--setenv=MULTIBOT_SESSION_ID={session}"));
+        }
+        if let Some(multibot) = &multibot {
+            command.arg(format!("--setenv=MULTIBOT_BIN={}", multibot.display()));
+        }
+        if let Some(path) = env.get("PATH") {
+            command.arg(format!("--setenv=PATH={path}"));
+        }
+        command.args(["--", "bash", "-c", r#"unset SHIP_SESSION_NAME
+log=$1
+seconds=$2
+multibot=$3
+session=$4
+label=$5
+shift 5
+timeout "$seconds" "$@" >"$log" 2>&1
+rc=$?
+if [ -n "$session" ] && [ -x "$multibot" ]; then
+    env -u MULTIBOT_SESSION_ID "$multibot" sessions send "$session" "[worker-done] $label finished (exit=$rc). Log: $log" >>"$log" 2>&1
+fi
+exit "$rc""#, "plan-pick"])
+            .arg(&log)
+            .arg(args.timeout.unwrap_or(1200).to_string())
+            .arg(multibot.unwrap_or_default())
+            .arg(session.map(String::as_str).unwrap_or_default())
+            .arg(args.ticket.as_deref().unwrap_or(&unit))
+            .arg(executable)
+            .args(["--plan-pick", "--run"]);
+        if args.json {
+            command.arg("--json");
+        }
+        command.arg("--brief").arg(&args.brief);
+        for (flag, value) in [("--rung", &args.rung), ("--lane", &args.lane)] {
+            if let Some(value) = value {
+                command.arg(flag).arg(value);
+            }
+        }
+        for vendor in &args.not_vendor {
+            command.arg("--not-vendor").arg(vendor);
+        }
+        for (flag, value) in [("--config", &args.config), ("--pools", &args.pools)] {
+            if let Some(value) = value {
+                command.arg(flag).arg(value);
+            }
+        }
+        Self { unit, log, command }
+    }
+}
+
+fn detached_command(args: &PickArgs) -> Result<ExitCode, String> {
+    if args.brief.as_path() != Path::new(runner::DEFAULT_BRIEF) {
+        return Err("--run reads brief.txt; use --brief only for dry runs".to_string());
+    }
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let env = std::env::vars().collect();
+    let mut launch = DetachedLaunch::new(args, &cwd, &executable, &env, now_epoch());
+    let output = launch.command.output()
+        .map_err(|error| format!("cannot launch systemd-run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "systemd-run failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if args.json {
+        println!("{}", serde_json::json!({"unit": launch.unit, "log": launch.log}));
+    } else {
+        println!("Worker launched: {}. Log: {}", launch.unit, launch.log.display());
+    }
+    Ok(ExitCode::from(ALLOWED_EXIT))
+}
+
 fn run_command(
     args: &PickArgs,
     config: &Config,
@@ -768,6 +903,9 @@ fn run_command(
 }
 
 fn pick_command(args: &PickArgs) -> Result<ExitCode, String> {
+    if args.detached {
+        return detached_command(args);
+    }
     if args.opencode_usage_export {
         return Ok(usage_export_command());
     }
@@ -1114,6 +1252,108 @@ mod tests {
     use token_ladder::domain::Role;
     use token_ladder::LaneSpec;
 
+    #[test]
+    fn detached_builder_forwards_worker_flags_and_parent_environment() {
+        let args = PlanPickCli::try_parse_from([
+            "plan-pick", "--detached", "--run", "--rung", "hard", "--lane", "codex",
+            "--not-vendor", "anthropic", "--not-vendor", "google", "--config", "config with 'quotes'.json",
+            "--pools", "pools.json", "--json", "--unit", "custom-unit", "--log", "worker log.txt",
+            "--timeout", "42", "--ticket", "VSTA-379", "--notify-session", "explicit-parent",
+        ]).unwrap().args;
+        let env = std::collections::BTreeMap::from([
+            ("MULTIBOT_SESSION_ID".to_string(), "env-parent".to_string()),
+            ("MULTIBOT_BIN".to_string(), "/some path/multibotd".to_string()),
+            ("PATH".to_string(), "/custom/bin:/usr/bin".to_string()),
+        ]);
+        let launch = DetachedLaunch::new(&args, Path::new("/repo with spaces"), Path::new("/bin/token-ladder"), &env, 123);
+        assert_eq!(launch.unit, "custom-unit");
+        assert_eq!(launch.log, Path::new("worker log.txt"));
+        let argv: Vec<_> = launch.command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        for arg in ["--user", "--no-block", "--expand-environment=no", "--unit=custom-unit",
+            "--working-directory=/repo with spaces", "--setenv=MULTIBOT_SESSION_ID=explicit-parent",
+            "--setenv=MULTIBOT_BIN=/some path/multibotd", "--setenv=PLAN_PICK_WORKER=1",
+            "--setenv=PATH=/custom/bin:/usr/bin"] {
+            assert!(argv.contains(&arg), "{arg}: {argv:?}");
+        }
+        assert!(!argv.contains(&"--detached"));
+        assert!(!argv.contains(&"--notify-session"));
+        let shell = argv[argv.iter().position(|arg| *arg == "-c").unwrap() + 1];
+        assert!(shell.contains("env -u MULTIBOT_SESSION_ID"));
+        assert!(shell.contains("unset SHIP_SESSION_NAME"));
+        let start = argv.iter().position(|arg| *arg == "--plan-pick").unwrap();
+        let inner = PlanPickCli::try_parse_from(std::iter::once("plan-pick").chain(argv[start + 1..].iter().copied())).unwrap().args;
+        assert!(inner.run);
+        assert!(!inner.detached);
+        assert!(inner.json);
+        assert_eq!(inner.rung, args.rung);
+        assert_eq!(inner.lane, args.lane);
+        assert_eq!(inner.not_vendor, args.not_vendor);
+        assert_eq!(inner.config, args.config);
+        assert_eq!(inner.pools, args.pools);
+    }
+
+    #[test]
+    fn detached_builder_defaults_to_parent_env_home_binary_and_twenty_minutes() {
+        let args = PlanPickCli::try_parse_from(["plan-pick", "--detached"]).unwrap().args;
+        let env = std::collections::BTreeMap::from([
+            ("HOME".to_string(), "/test home".to_string()),
+            ("MULTIBOT_SESSION_ID".to_string(), "env-parent".to_string()),
+        ]);
+        let launch = DetachedLaunch::new(&args, Path::new("/repo/test dir"), Path::new("/bin/token-ladder"), &env, 123);
+        assert_eq!(launch.unit, "plan-pick-test-dir-123");
+        assert_eq!(launch.log, Path::new("/tmp/plan-pick-plan-pick-test-dir-123.log"));
+        let argv: Vec<_> = launch.command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(argv.contains(&"--setenv=MULTIBOT_SESSION_ID=env-parent"));
+        assert!(argv.contains(&"--setenv=MULTIBOT_BIN=/test home/.multibot/multibotd"));
+        assert!(argv.contains(&"1200"));
+        let no_parent = DetachedLaunch::new(&args, Path::new("/repo"), Path::new("/bin/token-ladder"), &Default::default(), 123);
+        assert!(!no_parent.command.get_args().any(|arg| arg.to_string_lossy().starts_with("--setenv=MULTIBOT_SESSION_ID=")));
+    }
+
+    #[test]
+    fn detached_shell_keeps_values_literal_and_pings_with_exit_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("plan-pick-detached-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let worker = root.join("worker 'quoted' $binary");
+        let multibot = root.join("multibot 'quoted' $binary");
+        std::fs::write(&worker, "#!/bin/sh\nprintf '%s\\n' \"${SHIP_SESSION_NAME-unset}\"; printf '%s\\n' \"$@\"; exit \"$WORKER_EXIT\"\n").unwrap();
+        std::fs::write(&multibot, "#!/bin/sh\n[ \"${MULTIBOT_SESSION_ID-unset}\" = unset ] || exit 99\nprintf '%s\\n' \"$@\" > \"$PING_LOG\"\n").unwrap();
+        for path in [&worker, &multibot] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ticket = "VSTA-379 '$(touch pwned); $HOME";
+        let config = "config '$(touch pwned); $HOME.json";
+        let args = PlanPickCli::try_parse_from([
+            "plan-pick", "--detached", "--ticket", ticket, "--config", config,
+            "--log", "worker 'quoted' $log.txt", "--timeout", "42",
+        ]).unwrap().args;
+        let env = std::collections::BTreeMap::from([
+            ("MULTIBOT_BIN".to_string(), multibot.to_str().unwrap().to_string()),
+            ("MULTIBOT_SESSION_ID".to_string(), "parent '$(touch pwned)".to_string()),
+        ]);
+        let launch = DetachedLaunch::new(&args, &root, &worker, &env, 123);
+        let argv: Vec<_> = launch.command.get_args().collect();
+        let bash = argv.iter().position(|arg| *arg == "bash").unwrap();
+        for code in [0, 42, 124] {
+            let output = std::process::Command::new("bash")
+                .args(&argv[bash + 1..])
+                .current_dir(&root)
+                .env("MULTIBOT_SESSION_ID", "parent")
+                .env("SHIP_SESSION_NAME", "owner")
+                .env("WORKER_EXIT", code.to_string())
+                .env("PING_LOG", root.join("ping.txt"))
+                .output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let log = std::fs::read_to_string(root.join(&launch.log)).unwrap();
+            assert_eq!(log, format!("unset\n--plan-pick\n--run\n--brief\nbrief.txt\n--config\n{config}\n"));
+            let ping = std::fs::read_to_string(root.join("ping.txt")).unwrap();
+            assert_eq!(ping, format!("sessions\nsend\nparent '$(touch pwned)\n[worker-done] {ticket} finished (exit={code}). Log: {}\n", launch.log.display()));
+            assert!(!root.join("pwned").exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn lane(name: &str, pool: Option<&str>, credit: Option<&str>, chat_only: bool) -> LaneSpec {
         LaneSpec {
             lane: name.to_string(),
@@ -1258,6 +1498,12 @@ mod tests {
             loop_interval: false,
             claude_helper: false,
             run: false,
+            detached: false,
+            unit: None,
+            log: None,
+            timeout: None,
+            ticket: None,
+            notify_session: None,
             limited: None,
             set_credit: None,
             credit_at: None,
@@ -1300,6 +1546,12 @@ mod tests {
             loop_interval: false,
             claude_helper: false,
             run: false,
+            detached: false,
+            unit: None,
+            log: None,
+            timeout: None,
+            ticket: None,
+            notify_session: None,
             limited: None,
             set_credit: None,
             credit_at: None,

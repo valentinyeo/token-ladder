@@ -63,6 +63,9 @@ impl Sandbox {
             .env_remove("TOKEN_LADDER_LOCAL_CONFIG")
             .env_remove("PLAN_PICK_LAUNCHES")
             .env_remove("MULTIBOT_SESSION")
+            .env_remove("MULTIBOT_SESSION_ID")
+            .env_remove("MULTIBOT_BIN")
+            .env_remove("PLAN_PICK_WORKER")
             .env("PLAN_PICK_NO_SYSTEMD_RUN", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -135,20 +138,25 @@ fn now_epoch() -> f64 {
 }
 
 #[test]
-fn run_unsets_multiprompt_tab_and_preserves_path() {
+fn run_sets_worker_marker_unsets_multiprompt_tab_and_preserves_path() {
     let sandbox = Sandbox::new("env").with_config(config(vec![lane(
         "stub-a",
         "printf '%s' \"${MULTIPROMPT_TAB-unset}\" > tab.txt; printf '%s' \"$PATH\" > path.txt; \
+         printf '%s' \"$PLAN_PICK_WORKER\" > worker.txt; \
+         printf '%s' \"${MULTIBOT_SESSION_ID-unset}\" > parent.txt; \
          echo https://github.com/valentinyeo/token-ladder/pull/7",
     )]));
     let output = sandbox
         .command(&["pick", "--run"])
         .env("MULTIPROMPT_TAB", "tab-123")
         .env("MULTIBOT_SESSION", "chat-1")
+        .env("MULTIBOT_SESSION_ID", "parent-1")
         .output()
         .expect("binary runs");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(sandbox.worktree_text("tab.txt"), "unset");
+    assert_eq!(sandbox.worktree_text("worker.txt"), "1");
+    assert_eq!(sandbox.worktree_text("parent.txt"), "unset");
     assert_eq!(sandbox.worktree_text("path.txt"), std::env::var("PATH").expect("PATH"));
     let launches = sandbox.launches();
     assert_eq!(launches.len(), 1);
@@ -161,6 +169,78 @@ fn run_unsets_multiprompt_tab_and_preserves_path() {
         "https://github.com/valentinyeo/token-ladder/pull/7"
     );
     assert!(launches[0]["at"].as_f64().unwrap_or_default() > 0.0);
+}
+
+#[test]
+fn detached_worker_keeps_parent_tracking_but_not_owner_metadata() {
+    let sandbox = Sandbox::new("detached-env").with_config(config(vec![lane(
+        "stub-a",
+        "printf '%s' \"$MULTIBOT_SESSION_ID\" > parent.txt; \
+         printf '%s' \"$MULTIBOT_BIN\" > multibot.txt; \
+         printf '%s' \"${MULTIBOT_SESSION-unset}\" > owner.txt; \
+         printf '%s' \"$PLAN_PICK_WORKER\" > worker.txt; \
+         echo https://github.com/valentinyeo/token-ladder/pull/7",
+    )]));
+    let output = sandbox.command(&["--plan-pick", "--run"])
+        .env("PLAN_PICK_WORKER", "1")
+        .env("MULTIBOT_SESSION_ID", "parent-379")
+        .env("MULTIBOT_BIN", "/custom/multibotd")
+        .env("MULTIBOT_SESSION", "owner")
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(sandbox.worktree_text("parent.txt"), "parent-379");
+    assert_eq!(sandbox.worktree_text("multibot.txt"), "/custom/multibotd");
+    assert_eq!(sandbox.worktree_text("owner.txt"), "unset");
+    assert_eq!(sandbox.worktree_text("worker.txt"), "1");
+}
+
+#[test]
+fn run_delivers_worker_rules_at_the_start_of_the_brief() {
+    let sandbox = Sandbox::new("rules-brief").with_config(config(vec![lane(
+        "stub-a", "cat brief.txt; echo https://github.com/valentinyeo/token-ladder/pull/7",
+    )]));
+    let worker = sandbox.home.join(".gemini/config/plugins/pstack/skills/poteto-mode/worker.md");
+    std::fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    std::fs::write(&worker, "rules").unwrap();
+    for _ in 0..2 {
+        let (code, out, err) = sandbox.run_as_plan_pick(&["--run"]);
+        assert_eq!(code, 0, "{out}\n{err}");
+        let brief = sandbox.worktree_text("brief.txt");
+        assert!(brief.starts_with(&format!("Read {} before anything else.\n\n", worker.display())));
+        assert_eq!(brief.matches("poteto-mode/worker.md").count(), 1);
+        assert!(out.contains(&brief), "{out}");
+    }
+}
+
+#[test]
+fn detached_cli_reports_submission_and_systemd_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("detached-cli");
+    let bin = sandbox.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let systemd = bin.join("systemd-run");
+    std::fs::write(&systemd, "#!/bin/sh\nprintf '%s\\n' \"$@\" > systemd-args.txt\necho submission-error >&2\nexit \"${SYSTEMD_EXIT:-0}\"\n").unwrap();
+    std::fs::set_permissions(&systemd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    for surface in ["pick", "--plan-pick"] {
+        let output = sandbox.command(&[surface, "--detached", "--ticket", "VSTA-379", "--json"])
+            .env("PATH", &path).env("MULTIBOT_SESSION_ID", "parent-379")
+            .env_remove("SYSTEMD_EXIT").output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(status["unit"].as_str().unwrap().starts_with("plan-pick-VSTA-379-"));
+        assert!(status["log"].as_str().unwrap().ends_with(".log"));
+        let sent = sandbox.worktree_text("systemd-args.txt");
+        assert!(sent.contains("--setenv=MULTIBOT_SESSION_ID=parent-379\n"));
+        assert!(sent.contains("--setenv=PLAN_PICK_WORKER=1\n"));
+        assert!(!sent.lines().any(|line| line == "--detached"));
+        assert!(sandbox.launches().is_empty());
+    }
+    let failed = sandbox.command(&["--plan-pick", "--detached"])
+        .env("PATH", &path).env("SYSTEMD_EXIT", "1").output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("submission-error"));
 }
 
 #[test]
