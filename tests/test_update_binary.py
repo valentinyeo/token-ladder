@@ -117,12 +117,16 @@ class UpdateBinaryTests(unittest.TestCase):
         self.env.update(SMOKE_LOG=str(smoke), TOKEN_LADDER_CONFIG="/nowhere/config.json",
                         TOKEN_LADDER_ROOT="/nowhere")
         self.publish('#!/bin/sh\n'
-                     'if [ "$1" = pools ]; then echo "$* config=${TOKEN_LADDER_CONFIG:-unset} '
-                     'root=${TOKEN_LADDER_ROOT:-unset}" > "$SMOKE_LOG"; fi\n'
+                     'if [ "$1" = pools ]; then\n'
+                     '  dir=$(dirname "$0")\n'
+                     '  while [ "$dir" != / ] && [ ! -f "$dir/config.json" ]; do dir=$(dirname "$dir"); done\n'
+                     '  [ -f "$dir/config.json" ] || exit 1\n'
+                     '  echo "$* $dir config=${TOKEN_LADDER_CONFIG:-unset} root=${TOKEN_LADDER_ROOT:-unset}" > "$SMOKE_LOG"\n'
+                     'fi\n'
                      'echo token-ladder 9.9.9\n')
         result = self.run_update()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(smoke.read_text(), "pools --json config=unset root=unset\n")
+        self.assertEqual(smoke.read_text(), f"pools --json {config.parent} config=unset root=unset\n")
 
     def test_binary_that_cannot_find_config_leaves_target_untouched(self):
         self.install_old()
