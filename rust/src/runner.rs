@@ -6,6 +6,7 @@ use crate::picker::{self, PickContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -86,6 +87,7 @@ pub enum Outcome {
     Limited,
     Environment,
     Work,
+    Cancelled,
     None,
 }
 
@@ -96,6 +98,7 @@ impl Outcome {
             Outcome::Limited => "limited",
             Outcome::Environment => "environment",
             Outcome::Work => "work",
+            Outcome::Cancelled => "cancelled",
             Outcome::None => "none",
         }
     }
@@ -224,7 +227,10 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
         let attempt = attempt?;
         let empty = attempt.output.trim().is_empty();
         let pr_url = last_pr_url(&attempt.output);
-        if let Some(refused) = environment_refusal(&attempt.output).filter(|_| pr_url.is_none()) {
+        let cancelled = attempt.code == 130;
+        if let Some(refused) =
+            environment_refusal(&attempt.output).filter(|_| !cancelled && pr_url.is_none())
+        {
             let row = launch_row(
                 now,
                 Some(&lane_name),
@@ -307,7 +313,9 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
             continue;
         }
         let success = attempt.code == 0;
-        let failure = if success && pr_url.is_some() {
+        let failure = if cancelled {
+            Some("cancelled".to_string())
+        } else if success && pr_url.is_some() {
             None
         } else {
             Some("work".to_string())
@@ -317,7 +325,13 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
             Some(&lane_name),
             &rung_ctx,
             &caller,
-            if success { Outcome::Finished } else { Outcome::Work },
+            if cancelled {
+                Outcome::Cancelled
+            } else if success {
+                Outcome::Finished
+            } else {
+                Outcome::Work
+            },
             Some(attempt.code),
             pr_url.as_deref(),
             last_words(&attempt.output).as_str(),
@@ -363,7 +377,7 @@ pub fn limit_kind(code: i32, output: &str, empty: bool) -> Option<LimitKind> {
 }
 
 pub fn detect_limit(code: i32, output: &str, empty: bool) -> Option<(LimitKind, String)> {
-    if matches!(code, 124 | 137 | 143) {
+    if matches!(code, 124 | 130 | 137 | 143) {
         return None;
     }
     if empty {
@@ -883,7 +897,10 @@ fn run_worker(command: &str) -> Result<Attempt, RunnerError> {
     }
     let status = child.wait().map_err(RunnerError::Spawn)?;
     Ok(Attempt {
-        code: status.code().unwrap_or(FAILED_EXIT.into()),
+        code: status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(FAILED_EXIT.into()),
         output,
         seconds: started.elapsed().as_secs_f64(),
     })
@@ -1270,7 +1287,7 @@ mod tests {
 
     #[test]
     fn worker_wrapper_preserves_output_quoting_and_exit_status() {
-        for code in [0, 42, 124] {
+        for code in [0, 42, 124, 130] {
             let output = worker_command(&format!(
                 "printf '%s\\n' 'worker $HOME \"quoted\"'; printf '%s\\n' 'stderr' >&2; exit {code}"
             ))
@@ -1362,7 +1379,7 @@ mod tests {
 
     #[test]
     fn limit_kind_ignores_local_timeouts_and_signal_kills() {
-        for code in [124, 137, 143] {
+        for code in [124, 130, 137, 143] {
             for output in ["402 payment required", "429 rate limit exceeded"] {
                 assert_eq!(limit_kind(code, output, false), None, "exit {code}");
             }
@@ -1371,7 +1388,7 @@ mod tests {
 
     #[test]
     fn detect_limit_distinguishes_empty_timeouts_from_silent_exits() {
-        for code in [124, 137, 143] {
+        for code in [124, 130, 137, 143] {
             assert_eq!(detect_limit(code, "", true), None, "exit {code}");
         }
         for code in [0, 1] {
