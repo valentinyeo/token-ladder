@@ -1599,12 +1599,12 @@ mod tests {
             cfg.orchestrator_lane = Some(protected.to_string());
             let pinned = cfg.lane(protected).unwrap();
             let ctx = context(&cfg, &pools, &credits, &limits);
-            assert!(matches!(lane_eligibility(pinned, &ctx.lane, &[]), LaneEligibility::Skipped(SkipReason::OrchestratorOnly)));
-            assert!(burn_lane(pinned, &ctx.lane, &[]).is_none());
+            assert!(matches!(lane_eligibility(&pinned, &ctx.lane, &[]), LaneEligibility::Skipped(SkipReason::OrchestratorOnly)));
+            assert!(burn_lane(&pinned, &ctx.lane, &[]).is_none());
             for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
                 let rung = RungContext::fixed(rung);
                 assert_ne!(pick(&ctx, &rung).plan, protected);
-                let result = pick(&ctx.clone().pinning(Some(pinned)), &rung);
+                let result = pick(&ctx.clone().pinning(Some(&pinned)), &rung);
                 assert_eq!(result.plan, "none");
                 assert!(result.reason.contains("chat-only"));
             }

@@ -1122,7 +1122,7 @@ mod tests {
     #[test]
     fn repo_config_assigns_each_lane_its_role() {
         let config = repo_config();
-        let role = |name: &str| config.lane_role(config.lane(name).unwrap());
+        let role = |name: &str| config.lane_role(&config.lane(name).unwrap());
         assert_eq!(role("antigravity"), Role::Orchestrator);
         assert_eq!(role("opencode"), Role::Workhorse);
         assert_eq!(role("commandcode"), Role::Workhorse);
@@ -1152,9 +1152,9 @@ mod tests {
             for (name, pool) in [("antigravity", "google"), ("claude", "claude"), ("codex", "codex")] {
                 let lane = config.lane(name).unwrap();
                 assert!(!lane.chat_only);
-                assert_eq!(config.is_orchestrator_lane(lane), name == protected);
+                assert_eq!(config.is_orchestrator_lane(&lane), name == protected);
                 assert_eq!(config.is_orchestrator_pool(pool), name == protected);
-                assert_eq!(config.lane_role(lane), if name == protected { Role::Orchestrator } else { Role::Heavy });
+                assert_eq!(config.lane_role(&lane), if name == protected { Role::Orchestrator } else { Role::Heavy });
             }
         }
         config.orchestrator_lane = Some("  ".to_string());

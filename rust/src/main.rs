@@ -1353,7 +1353,7 @@ mod tests {
             &rung,
         );
         assert_eq!(result.plan, "commandcode");
-        let role = config.lane_role(config.lane("antigravity").unwrap());
+        let role = config.lane_role(&config.lane("antigravity").unwrap());
         assert_eq!(role, Role::Orchestrator);
     }
 
