@@ -155,7 +155,9 @@ impl Sandbox {
 
     fn base_config(&self) -> Value {
         json!({
+            "orchestrator_lane": "antigravity",
             "lanes": [
+                {"lane": "antigravity", "pool": "google"},
                 {"lane": "codex", "pool": "codex", "command": "true"},
                 {"lane": "opencode", "credit": "opencode", "command": "true"}
             ],

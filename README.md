@@ -1,6 +1,6 @@
 # token-ladder
 
-Token Ladder reads subscription usage for Claude, Codex (including `hax`), Grok and Google Antigravity. The Google Antigravity plan is chat-only for orchestrators, never code workers.
+Token Ladder reads subscription usage for Claude, Codex (including `hax`), Grok and Google Antigravity. `orchestrator_lane` protects one chat subscription from workers, defaulting to `antigravity`.
 
 `collect` runs on a timer and writes the state. `pools --json` prints the current pool states for any caller. `grok-set` records a Grok reading. Nothing here chooses a plan, reserves a pool, launches a session or holds a lease: those rules live in `spawn-worker` code and in the valentin-mode skill.
 
@@ -52,7 +52,7 @@ For the default medium rung, the Cursor lane runs first while its `first_until` 
 | 5 | Codex / Claude | Subscription pools; lowest pace first, below 0.80x |
 | 6 | Cursor | Subscription pool; last after `first_until` |
 
-Claude workers run through `plan-pick --run` using Sonnet 5.5 at medium effort on `medium` and Opus 5.5 at high effort on `hard`. `--lane claude` and `--lane anthropic` pin that lane when its pool is ON; OFF still refuses. Antigravity remains chat-only.
+Claude workers run through `plan-pick --run` using Sonnet 5.5 at medium effort on `medium` and Opus 5.5 at high effort on `hard`. `--lane claude` and `--lane anthropic` pin that lane when its pool is ON; OFF still refuses. The configured `orchestrator_lane` remains chat-only.
 
 ### Agent-held lanes
 
@@ -78,9 +78,9 @@ The values are `light`, `medium`, and `hard`. No line means `medium`. Invalid or
 
 `config.json` `rungs` lists allowed lanes in order. Each entry can override `model` and `effort`.
 
-- Light uses DeepSeek Flash lanes and the pinned Vercel GLM 5.3 Flash lane with `low` thinking.
-- Medium tries workhorses with `medium` thinking first, then Codex `gpt-6.1-sol` or Claude `claude-sonnet-5-5` at `medium` effort below 0.80x pace, lowest pace first.
-- Hard allows Codex `gpt-6.1-sol` and Claude `claude-opus-5-5` at `high` effort, lowest pace first.
+- Light uses all five DeepSeek Flash / GLM workhorse lanes first with `low` thinking. When those pools are unavailable, it falls back to Claude Haiku 5.5 (`claude-haiku-5-5`), Codex Luna (`gpt-6-luna`), or Gemini 3.8 Flash (`gemini-3.8-flash`) at low effort, excluding the protected subscription.
+- Medium tries workhorses with `medium` thinking first, then Codex `gpt-6.1-sol`, Claude `claude-sonnet-5-5`, or Antigravity `gemini-4-neon-medium` at medium effort below 0.80x pace, lowest pace first, plus Cursor.
+- Hard allows Codex `gpt-6.1-sol`, Claude `claude-opus-5-5`, and Antigravity `gemini-4-neon-high` at high effort, lowest pace first.
 
 Pool limits, credit floors, manual skips, and pace apply within each rung. No capacity in light or medium climbs to the next rung. A climbed rung with no free lane falls back to the highest lower rung that has one and says so in one line (`rung hard has no free lane; running at medium`), and the climb stays recorded, so the next run tries the higher rung first. `--run` exits 75 only when no rung has a free lane, meaning wait. Rung picks never use the legacy least-ahead-of-pace fallback or bypass pace through a burn override.
 
@@ -102,11 +102,13 @@ The command reads each PR's earliest verifier PASS/FAIL comment through `gh api 
 
 Never use Hypertask `brain-*` labels or any ticket difficulty tag to select a rung. Never make an extra model call to judge difficulty. Only the brief and recorded outcomes select the rung.
 
-### Antigravity is orchestrator-only
+### Switchable orchestrator subscription
 
-Antigravity stays in `plans` and `lanes` for quota tracking, dashboard cards and lane-status checks. Its plan, lane and Google pool are `chat_only`, and no worker rung includes it. Missing or stale pool metadata cannot override the lane's chat-only flag. Reserve, burn and shared-chat settings cannot enable it for workers.
+Set top-level `"orchestrator_lane": "antigravity"` in `config.json` to protect the Google subscription for chat. Change it to `"claude"` or `"codex"` to protect that subscription instead and release Antigravity for workers. The setting matches lane names without case sensitivity and ignores surrounding spaces. The protected lane is skipped on every rung, including pinned and burn-first picks. Existing lane, plan and pool `chat_only: true` flags still protect legacy configurations.
 
-The bash hook refuses `agy --print` and `agy -p` worker launches, including wrapped commands. Delegate through `plan-pick --run` to the configured pi lanes, Codex, or Claude instead. Read-only `agy /usage`, `agy -p /usage`, version and status commands remain allowed. Prompt usage lines mark Antigravity `(chat-only)`.
+All three subscriptions appear on light, medium and hard. Claude includes Fable, Opus 5.5, Sonnet 5.5 and Haiku 5.5. Codex includes Astra, Sol, Terra and Luna. Antigravity includes Gemini 4 Carbon, Gemini 4 Neon and Gemini 3.8 Flash. Inclusion does not make the strongest models worker defaults; the rung table selects the worker model.
+
+The bash hook follows the same setting. With Antigravity protected it refuses `agy --print` and `agy -p` workers, but allows `claude -p` and Codex. With Claude protected it refuses `claude -p` / `--print`; with Codex protected it refuses headless `hax --provider=codex` and `codex exec`. Shell wrappers do not bypass protection. Read-only Antigravity `/usage` remains allowed. Delegate workers through `plan-pick --run`. Pool and prompt usage reports mark the protected subscription `(chat-only)`.
 
 ### Worker limits
 
@@ -139,7 +141,7 @@ Change the pin in `ci/lanes.json` and both paths follow.
 
 ## Google Antigravity usage
 
-`plan-pick --plans` shows the `google` pool as chat-only / orchestrator-only, with used, limit and pace fields. `--plans --json` adds a `usage` object to its plan. `token-ladder pools --json` also includes `google`, with `chat_only: true` and `shared_with_chats: false`. See [Antigravity is orchestrator-only](#antigravity-is-orchestrator-only).
+By default, `plan-pick --plans` shows the `google` pool as chat-only / orchestrator-only, with used, limit and pace fields. `--plans --json` adds a `usage` object to its plan. `token-ladder pools --json` also includes `google`, with `chat_only: true` and `shared_with_chats: false`. See [Switchable orchestrator subscription](#switchable-orchestrator-subscription).
 
 ### Antigravity quota
 
@@ -353,7 +355,7 @@ Right call for this week: helpers move from Codex to Claude until Claude catches
 | OpenCode Go Plus ($40/month) | `opencode-read --print` and `--credits --print`; `plan-pick --plans` | Separate monthly, weekly and 5-hour windows; $200 included allowance; live or anchored prepaid credit above $2 after included allowance is gone; never top up |
 | OpenRouter | `GET https://openrouter.ai/api/v1/key` | dollars spent vs cap (pay as you go, last resort) |
 | Cursor | `plan-pick --plans`: Composer 2.5 and Grok 4.7, local and Cursor cloud agents, no extra cost | display only, reserved for the grok bot |
-| Google Antigravity | Local history timestamps only, no credentials or quota API | UTC-day history count; quota, limit and pace unknown; chat-only, never workers |
+| Google Antigravity | Local history timestamps only, no credentials or quota API | UTC-day history count; quota, limit and pace unknown; protected by default |
 
 ## Core idea: pace, not percent
 
@@ -425,7 +427,7 @@ token-ladder reset-add claude 2026-12-01T18:00:00Z --config config.json
 
 `reset-add` validates the ISO-8601 timestamp, drops entries that already expired, writes `config.local.json` atomically, and prints the active resets. `token-ladder status` and `hook-prompt` show them too (`Codex bonus reset in 14h (burn now)`).
 
-A reset inside `reset_burn_hours` (default 36) on a worker lane pushes that lane first on `medium` and `hard`, ahead of the tier order and the pace skip, while the pool is under `reset_use_at_percent` (default 95). Antigravity and any lane or pool marked `chat_only` are never picked as workers. Claude is a heavy worker lane, so its eligible resets can promote it too.
+A reset inside `reset_burn_hours` (default 36) on a worker lane pushes that lane first on `medium` and `hard`, ahead of the tier order and the pace skip, while the pool is under `reset_use_at_percent` (default 95). The configured `orchestrator_lane` and any lane or pool marked `chat_only` are never picked as workers. Claude is a heavy worker lane, so its eligible resets can promote it too.
 
 ## Memory constraint (measured 2026-10-10)
 

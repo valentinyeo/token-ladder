@@ -127,7 +127,7 @@ fn lane(name: &str, command: &str) -> Value {
 }
 
 fn config(lanes: Vec<Value>) -> Value {
-    json!({"lanes": lanes, "limited_hours": 1, "credit_limited_hours": 12})
+    json!({"orchestrator_lane": "antigravity", "lanes": lanes, "limited_hours": 1, "credit_limited_hours": 12})
 }
 
 fn now_epoch() -> f64 {

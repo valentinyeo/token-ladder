@@ -464,6 +464,10 @@ pub fn current_pools(env: &usage::Env, cfg: &Value, claude: &ClaudeRead, codex: 
         pool_state(grok.as_ref(), None, cfg, now, None).into_pool(),
     );
     pools.insert("google".to_string(), read_google(env, cfg, now));
+    let config = crate::config::Config::parse(&cfg.to_string(), "pool config").unwrap_or_default();
+    for (name, pool) in &mut pools {
+        pool.chat_only |= config.is_orchestrator_pool(name);
+    }
     pools
 }
 

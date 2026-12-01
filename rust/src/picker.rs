@@ -76,8 +76,8 @@ pub fn vendor_exclusions(values: &[String]) -> Vec<String> {
     names
 }
 
-pub fn is_orchestrator(lane: &LaneSpec, pools: &Pools) -> bool {
-    lane.role() == Role::Orchestrator || lane_pool(lane, pools).is_some_and(|pool| pool.chat_only)
+pub fn is_orchestrator(cfg: &Config, lane: &LaneSpec, pools: &Pools) -> bool {
+    cfg.is_orchestrator_lane(lane) || lane_pool(lane, pools).is_some_and(|pool| pool.chat_only)
 }
 
 fn burn_key(lane: &LaneSpec) -> Option<&'static str> {
@@ -128,7 +128,7 @@ pub fn burn_lane(
     ctx: &LaneContext<'_>,
     excluded: &[String],
 ) -> Option<f64> {
-    if !lane.role().runs_workers() || is_orchestrator(lane, ctx.pools) {
+    if !lane.role().runs_workers() || is_orchestrator(ctx.cfg, lane, ctx.pools) {
         return None;
     }
     if lane
@@ -243,7 +243,7 @@ pub fn lane_eligibility(
     ctx: &LaneContext<'_>,
     excluded: &[String],
 ) -> LaneEligibility {
-    if is_orchestrator(lane, ctx.pools) {
+    if is_orchestrator(ctx.cfg, lane, ctx.pools) {
         return LaneEligibility::skipped(SkipReason::OrchestratorOnly);
     }
     if lane
@@ -285,7 +285,7 @@ fn pinned_lane_eligibility(
     ctx: &LaneContext<'_>,
     excluded: &[String],
 ) -> LaneEligibility {
-    if is_orchestrator(lane, ctx.pools) {
+    if is_orchestrator(ctx.cfg, lane, ctx.pools) {
         return LaneEligibility::skipped(SkipReason::OrchestratorOnly);
     }
     if lane
@@ -403,11 +403,21 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
         if !lane.usable() {
             continue;
         }
-        let eligibility = lane_eligibility(lane, &ctx.lane, &ctx.excluded);
+        let eligibility = if !ctx.lane.cfg.rungs.lanes(rung).is_empty()
+            && !lane_in_rung(ctx.lane.cfg, lane, rung)
+            && !is_orchestrator(ctx.lane.cfg, lane, ctx.lane.pools)
+        {
+            LaneEligibility::skipped(SkipReason::NotInRung { rung })
+        } else {
+            lane_eligibility(lane, &ctx.lane, &ctx.excluded)
+        };
         if !eligibility.is_ready() {
             skipped.push((lane.lane.clone(), eligibility.reason()));
         }
-        if rung != Rung::Hard || lane.role() == Role::Heavy {
+        if rung != Rung::Light
+            && (ctx.lane.cfg.rungs.lanes(rung).is_empty() || lane_in_rung(ctx.lane.cfg, lane, rung))
+            && (rung != Rung::Hard || lane.role() == Role::Heavy)
+        {
             if let Some(hours) = burn_lane(lane, &ctx.lane, &ctx.excluded) {
                 burn.push((lane, hours));
             }
@@ -448,7 +458,9 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
     burn.sort_by(|left, right| left.1.partial_cmp(&right.1).unwrap_or(Ordering::Equal));
     let burn_first: Option<(&LaneSpec, f64)> = burn.first().copied();
     let normal: Option<&Rated<'_>> = match rung {
-        Rung::Light => primary.first().or_else(|| last_resort.first()),
+        Rung::Light => primary.first().or_else(|| last_resort.first()).or_else(|| {
+            heavy.iter().find(|item| lane_in_rung(ctx.lane.cfg, item.lane, Rung::Light))
+        }),
         Rung::Medium => primary
             .first()
             .or_else(|| last_resort.first())
@@ -1055,6 +1067,7 @@ mod tests {
     fn orchestrator_lanes_are_never_picked_on_any_rung() {
         let (mut cfg, mut pools, credits) = workhorse_stack();
         cfg.lanes[0].chat_only = false;
+        cfg.orchestrator_lane = Some("antigravity".to_string());
         pools.get_mut("google").unwrap().chat_only = false;
         let mut chat = lane("claude", "heavy");
         chat.chat_only = true;
@@ -1570,6 +1583,66 @@ mod tests {
     }
 
     #[test]
+    fn switchable_orchestrator_is_refused_on_every_rung_even_when_pinned_or_burning() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let mut cfg = Config::load(&path).unwrap();
+        let pools = Pools::from([
+            ("google".to_string(), quiet_codex_pool(0.1)),
+            ("claude".to_string(), quiet_codex_pool(0.1)),
+            ("codex".to_string(), quiet_codex_pool(0.1)),
+        ]);
+        let credits = Credits::new();
+        let limits = empty_limits();
+        with_bonus(&mut cfg, "claude", 1);
+        with_bonus(&mut cfg, "codex", 1);
+        for protected in ["antigravity", "claude", "codex"] {
+            cfg.orchestrator_lane = Some(protected.to_string());
+            let pinned = cfg.lane(protected).unwrap();
+            let ctx = context(&cfg, &pools, &credits, &limits);
+            assert!(matches!(lane_eligibility(pinned, &ctx.lane, &[]), LaneEligibility::Skipped(SkipReason::OrchestratorOnly)));
+            assert!(burn_lane(pinned, &ctx.lane, &[]).is_none());
+            for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
+                let rung = RungContext::fixed(rung);
+                assert_ne!(pick(&ctx, &rung).plan, protected);
+                let result = pick(&ctx.clone().pinning(Some(pinned)), &rung);
+                assert_eq!(result.plan, "none");
+                assert!(result.reason.contains("chat-only"));
+            }
+        }
+    }
+
+    #[test]
+    fn light_uses_workhorses_then_unprotected_small_models() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let mut cfg = Config::load(&path).unwrap();
+        let credits = Credits::new();
+        let limits = empty_limits();
+        let rung = RungContext::fixed(Rung::Light);
+        let mut pools = Pools::from([
+            ("opencode".to_string(), credit_lane_pool(0.1)),
+            ("claude".to_string(), quiet_codex_pool(0.2)),
+            ("codex".to_string(), quiet_codex_pool(0.3)),
+            ("google".to_string(), quiet_codex_pool(0.1)),
+        ]);
+        assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "opencode");
+        pools.get_mut("opencode").unwrap().state = Some("OFF".to_string());
+        for (lane, model) in [("claude", "claude-haiku-5-5"), ("codex", "gpt-6-luna")] {
+            let result = pick(&context(&cfg, &pools, &credits, &limits), &rung);
+            assert_eq!(result.plan, lane);
+            assert!(result.command.unwrap().contains(model));
+            pools.get_mut(lane).unwrap().state = Some("OFF".to_string());
+        }
+        assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "none");
+        cfg.orchestrator_lane = Some("claude".to_string());
+        pools.get_mut("claude").unwrap().state = Some("ON".to_string());
+        for (rung, model) in [(Rung::Light, "gemini-3.8-flash"), (Rung::Medium, "gemini-4-neon-medium"), (Rung::Hard, "gemini-4-neon-high")] {
+            let result = pick(&context(&cfg, &pools, &credits, &limits), &RungContext::fixed(rung));
+            assert_eq!(result.plan, "antigravity");
+            assert!(result.command.unwrap().contains(&format!("--model {model}")));
+        }
+    }
+
+    #[test]
     fn repo_light_applies_low_thinking_to_workhorses() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
         let cfg = Config::load(&path).unwrap();
@@ -1710,7 +1783,8 @@ mod tests {
                         let command = result.command.unwrap();
                         let flags = match rung {
                             Rung::Medium => "--model claude-sonnet-5-5 --effort medium",
-                            Rung::Light | Rung::Hard => "--model claude-opus-5-5 --effort high",
+                            Rung::Light => "--model claude-haiku-5-5 --effort low",
+                            Rung::Hard => "--model claude-opus-5-5 --effort high",
                         };
                         assert!(command.contains(flags), "{command}");
                     }
