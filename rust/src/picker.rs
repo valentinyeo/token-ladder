@@ -1305,6 +1305,7 @@ mod tests {
         pools.get_mut("opencode").unwrap().resets_at = Some(Stampish::Epoch((NOW - DAY) as f64));
         assert!(allowance_value_per_day(&opencode, &cfg, &pools, NOW).is_none());
         pools.get_mut("opencode").unwrap().resets_at = None;
+        pools.get_mut("opencode").unwrap().used_pct = Some(2.0);
         assert!(allowance_value_per_day(&opencode, &cfg, &pools, NOW).is_none());
         let limits = empty_limits();
         assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &RungContext::fixed(Rung::Medium)).plan, "commandcode");
