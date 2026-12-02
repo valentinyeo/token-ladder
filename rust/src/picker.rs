@@ -167,6 +167,38 @@ pub fn expiring_value_per_day(
     Some((remaining / days, remaining, days))
 }
 
+pub fn allowance_value_per_day(
+    lane: &LaneSpec,
+    cfg: &Config,
+    pools: &Pools,
+    now: i64,
+) -> Option<(f64, f64, f64)> {
+    let key = lane
+        .pool
+        .clone()
+        .or_else(|| lane.credit.as_ref().map(|name| format!("credit:{name}")))?;
+    let allowance = cfg
+        .plans
+        .iter()
+        .find(|plan| plan.pool.as_deref() == Some(key.as_str()))?
+        .included_allowance_usd
+        .filter(|usd| usd.is_finite() && *usd > 0.0)?;
+    let pool = pools.get(&key)?;
+    let used = pool.used_pct.filter(|used| used.is_finite())?;
+    let reset = pool.reset_epoch()?;
+    if reset <= now {
+        return None;
+    }
+    let days = (reset - now) as f64 / SECONDS_PER_DAY;
+    let remaining = allowance * (100.0 - used).clamp(0.0, 100.0) / 100.0;
+    Some((remaining / days, remaining, days))
+}
+
+pub fn lane_value_per_day(lane: &LaneSpec, ctx: &LaneContext<'_>) -> Option<(f64, f64, f64)> {
+    expiring_value_per_day(lane, ctx.credits, ctx.now)
+        .or_else(|| allowance_value_per_day(lane, ctx.cfg, ctx.pools, ctx.now))
+}
+
 pub fn lane_balance_score(lane: &LaneSpec, pools: &Pools) -> f64 {
     match lane_pool(lane, pools) {
         Some(pool) => pool
@@ -268,7 +300,7 @@ pub fn lane_eligibility(
             note: "credit unknown".to_string(),
         });
     }
-    match expiring_value_per_day(lane, ctx.credits, ctx.now) {
+    match lane_value_per_day(lane, ctx) {
         Some((per_day, remaining, days)) => LaneEligibility::ready(
             per_day,
             format!("${remaining:.2} left, {days:.1} days to reset = ${per_day:.2}/day"),
@@ -426,8 +458,7 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
             index,
             lane,
             eligibility,
-            value_per_day: expiring_value_per_day(lane, ctx.lane.credits, ctx.lane.now)
-                .map(|(per_day, _, _)| per_day),
+            value_per_day: lane_value_per_day(lane, &ctx.lane).map(|(per_day, _, _)| per_day),
             pace: lane_balance_score(lane, ctx.lane.pools).into(),
         });
     }
@@ -1171,6 +1202,116 @@ mod tests {
         let result = pick(&ctx, &RungContext::fixed(Rung::Light));
         assert_eq!(result.plan, "commandcode");
         assert!(result.reason.contains("pace 0.30x"), "{}", result.reason);
+    }
+
+    fn opencode_against_commandcode(commandcode_pace: f64) -> (Config, Pools, Credits) {
+        let mut opencode = lane("opencode", "workhorse");
+        opencode.pool = Some("opencode".to_string());
+        opencode.credit = None;
+        opencode.vendor = Some("deepseek".to_string());
+        let mut cfg = config_with(vec![
+            lane("commandcode", "workhorse"),
+            opencode,
+            lane("codex", "heavy"),
+        ]);
+        cfg.plans.push(crate::config::PlanSpec {
+            name: "OpenCode Go Plus".to_string(),
+            vendor: Some("opencode".to_string()),
+            pool: Some("opencode".to_string()),
+            included_allowance_usd: Some(200.0),
+            ..crate::config::PlanSpec::default()
+        });
+        let pools = Pools::from([
+            (
+                "opencode".to_string(),
+                Pool {
+                    state: Some("ON".to_string()),
+                    used_pct: Some(2.0),
+                    pace_ratio: Some(0.3),
+                    resets_at: Some(Stampish::Epoch((NOW + 28 * DAY) as f64)),
+                    ..Pool::default()
+                },
+            ),
+            (
+                "credit:commandcode".to_string(),
+                Pool {
+                    state: Some("ON".to_string()),
+                    used_pct: Some(50.0),
+                    pace_ratio: Some(commandcode_pace),
+                    credits_usd: Some(50.0),
+                    credit_floor_usd: Some(2.0),
+                    resets_at: Some(Stampish::Epoch((NOW + 20 * DAY) as f64)),
+                    ..Pool::default()
+                },
+            ),
+            ("codex".to_string(), credit_lane_pool(0.5)),
+        ]);
+        let credits = Credits::from([(
+            "commandcode".to_string(),
+            CreditEntry {
+                credits: Some(35.0),
+                period_end: Some(Stampish::Epoch((NOW + 20 * DAY) as f64)),
+                ..CreditEntry::default()
+            },
+        )]);
+        (cfg, pools, credits)
+    }
+
+    #[test]
+    fn opencode_allowance_wins_over_commandcode_ahead_of_pace() {
+        let (cfg, pools, credits) = opencode_against_commandcode(1.52);
+        let limits = empty_limits();
+        let ctx = context(&cfg, &pools, &credits, &limits);
+        for rung in [Rung::Light, Rung::Medium] {
+            let result = pick(&ctx, &RungContext::fixed(rung));
+            assert_eq!(result.plan, "opencode");
+            assert!(
+                result.reason.contains("$196.00 left, 28.0 days to reset = $7.00/day"),
+                "{}",
+                result.reason
+            );
+            assert!(
+                result.reason.contains("commandcode (pace 1.52x is above 1.1x)"),
+                "{}",
+                result.reason
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_allowance_per_day_beats_commandcode_under_pace() {
+        let (cfg, pools, credits) = opencode_against_commandcode(0.9);
+        let limits = empty_limits();
+        let ctx = context(&cfg, &pools, &credits, &limits);
+        let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
+        assert_eq!(result.plan, "opencode");
+        assert!(result.reason.contains("= $7.00/day"), "{}", result.reason);
+        let commandcode = lane_eligibility(&cfg.lanes[0], &ctx.lane, &[]);
+        assert!(commandcode.is_ready());
+        assert!(commandcode.reason().contains("$50.00 left, 20.0 days to reset = $2.50/day"), "{}", commandcode.reason());
+    }
+
+    #[test]
+    fn allowance_value_needs_a_plan_allowance_a_reading_and_a_future_reset() {
+        let (mut cfg, mut pools, credits) = opencode_against_commandcode(0.9);
+        let opencode = cfg.lanes[1].clone();
+        let (per_day, remaining, days) = allowance_value_per_day(&opencode, &cfg, &pools, NOW).unwrap();
+        assert!((per_day - 7.0).abs() < 1e-9, "{per_day}");
+        assert!((remaining - 196.0).abs() < 1e-9, "{remaining}");
+        assert!((days - 28.0).abs() < 1e-9, "{days}");
+        assert!(allowance_value_per_day(&cfg.lanes[0], &cfg, &pools, NOW).is_none());
+        pools.get_mut("opencode").unwrap().used_pct = Some(120.0);
+        assert_eq!(allowance_value_per_day(&opencode, &cfg, &pools, NOW).unwrap().1, 0.0);
+        pools.get_mut("opencode").unwrap().resets_at = Some(Stampish::Epoch((NOW - DAY) as f64));
+        assert!(allowance_value_per_day(&opencode, &cfg, &pools, NOW).is_none());
+        pools.get_mut("opencode").unwrap().resets_at = None;
+        pools.get_mut("opencode").unwrap().used_pct = Some(2.0);
+        assert!(allowance_value_per_day(&opencode, &cfg, &pools, NOW).is_none());
+        let limits = empty_limits();
+        assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &RungContext::fixed(Rung::Medium)).plan, "commandcode");
+        pools.get_mut("opencode").unwrap().resets_at = Some(Stampish::Epoch((NOW + 28 * DAY) as f64));
+        cfg.plans[0].included_allowance_usd = None;
+        assert!(allowance_value_per_day(&opencode, &cfg, &pools, NOW).is_none());
     }
 
     #[test]
