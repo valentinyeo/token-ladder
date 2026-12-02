@@ -1,4 +1,4 @@
-use crate::config::{load_json_or_default, parse_stamp, Pool, Pools, Stampish};
+use crate::config::{load_json_or_default, parse_stamp, Config, Pool, Pools, Stampish};
 use crate::ledger::{self, CreditSource};
 use crate::runner;
 use crate::usage::{
@@ -18,6 +18,8 @@ const USER_AGENT: &str = "token-ladder/0.4 (+https://github.com/valentinyeo/toke
 const PUSH_TRIED: &str = "push_tried";
 const PUSH_EVERY_SECONDS: f64 = 1800.0;
 const STALE_SECONDS: f64 = 1800.0;
+const OPENCODE_PLAN_FILE: &str = ".local/state/pacing/opencode.json";
+const OPENCODE_STALE_SECONDS: f64 = 3.0 * 3600.0;
 
 pub fn cfg_num(cfg: &Value, key: &str, fallback: f64) -> f64 {
     cfg.get(key)
@@ -464,11 +466,142 @@ pub fn current_pools(env: &usage::Env, cfg: &Value, claude: &ClaudeRead, codex: 
         pool_state(grok.as_ref(), None, cfg, now, None).into_pool(),
     );
     pools.insert("google".to_string(), read_google(env, cfg, now));
-    let config = crate::config::Config::parse(&cfg.to_string(), "pool config").unwrap_or_default();
+    let config = Config::parse(&cfg.to_string(), "pool config").unwrap_or_default();
+    if let Some(pool) = read_opencode(env, cfg, now) {
+        pools.insert("opencode".to_string(), pool);
+    }
+    if let Some(pool) = read_commandcode(env, &config, now) {
+        pools.insert("credit:commandcode".to_string(), pool);
+    }
     for (name, pool) in &mut pools {
         pool.chat_only |= config.is_orchestrator_pool(name);
     }
     pools
+}
+
+fn period_pace(used_pct: f64, start: f64, end: f64, now: f64) -> (f64, f64) {
+    let elapsed = if end > start {
+        ((now - start) / (end - start) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let pace = used_pct / elapsed.max(usage::PACE_MIN_WEEK_ELAPSED_PCT);
+    (elapsed, round_to(pace, 4))
+}
+
+fn opencode_window<'a>(plan: &'a Value, name: &str) -> Option<&'a Value> {
+    plan.get("windows")?
+        .as_array()?
+        .iter()
+        .find(|window| window.get("name").and_then(Value::as_str) == Some(name))
+}
+
+pub fn read_opencode(env: &usage::Env, cfg: &Value, now: f64) -> Option<Pool> {
+    let text = std::fs::read_to_string(env.home_file(OPENCODE_PLAN_FILE)).ok()?;
+    let plan: Value = serde_json::from_str(&text).ok()?;
+    let measured = plan
+        .get("measured_at")
+        .and_then(Value::as_str)
+        .and_then(parse_stamp)? as f64;
+    if now - measured > OPENCODE_STALE_SECONDS {
+        return None;
+    }
+    let monthly = opencode_window(&plan, "monthly")?;
+    let used = finite(monthly.get("used").and_then(Value::as_f64))?.clamp(0.0, 100.0);
+    let reset = finite(monthly.get("resets_at").and_then(Value::as_f64))?;
+    let length = finite(monthly.get("length_h").and_then(Value::as_f64)).filter(|hours| *hours > 0.0)? * 3600.0;
+    if reset <= now {
+        return None;
+    }
+    let warn = cfg_num(cfg, "pool_warn_pct", 80.0);
+    let off = cfg_num(cfg, "pool_off_pct", 95.0);
+    let mut state = "ON";
+    let mut five_hour = None;
+    for name in ["5-hour", "weekly", "monthly"] {
+        let Some(window) = opencode_window(&plan, name) else {
+            continue;
+        };
+        let open = window
+            .get("resets_at")
+            .and_then(Value::as_f64)
+            .is_none_or(|at| at > now);
+        let spent = if open {
+            finite(window.get("used").and_then(Value::as_f64)).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if name == "5-hour" {
+            five_hour = Some(spent);
+        }
+        let status = window
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let blocked = open && (status.contains("limit") || status.contains("exceed"));
+        if spent >= off || blocked {
+            state = "OFF";
+        } else if spent >= warn && state == "ON" {
+            state = "WARN";
+        }
+    }
+    let (elapsed, pace) = period_pace(used, reset - length, reset, now);
+    Some(Pool {
+        state: Some(state.to_string()),
+        used_pct: Some(used),
+        pace_ratio: Some(pace),
+        resets_at: Some(Stampish::Epoch(reset)),
+        hours_left: Some(round_to((reset - now) / 3600.0, 1)),
+        window_minutes: Some((length / 60.0) as u64),
+        elapsed_pct: Some(round_to(elapsed, 2)),
+        five_hour_used_pct: five_hour,
+        source: Some("opencode-read (~/.local/state/pacing/opencode.json)".to_string()),
+        ..Pool::default()
+    })
+}
+
+pub fn read_commandcode(env: &usage::Env, config: &Config, now: f64) -> Option<Pool> {
+    let credits = ledger::read_credits(&env.state_file("lane-credits.json"));
+    let entry = credits.get("commandcode")?;
+    let number = |key: &str| finite(entry.get(key).and_then(Value::as_f64));
+    let left = number("credits")?;
+    let start = number("period_start")?;
+    let end = number("period_end")?;
+    let at = number("at")?;
+    let windows = entry.get("windows")?;
+    if windows.get("fiveHour").is_none() || windows.get("weekly").is_none() {
+        return None;
+    }
+    if end <= start || now >= end || now - at > config.credit_stale_hours.max(0.0) * 3600.0 {
+        return None;
+    }
+    let read = ledger::commandcode_pool(Some(entry), now, config);
+    let used = ((ledger::COMMANDCODE_MONTHLY_CREDITS - left) / ledger::COMMANDCODE_MONTHLY_CREDITS
+        * 100.0)
+        .clamp(0.0, 100.0);
+    let mut state = read
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("OFF")
+        .to_string();
+    if state == "ON" && used >= config.pool_warn_pct {
+        state = "WARN".to_string();
+    }
+    let (elapsed, pace) = period_pace(used, start, end, now);
+    Some(Pool {
+        state: Some(state),
+        used_pct: Some(round_to(used, 2)),
+        pace_ratio: Some(pace),
+        resets_at: Some(Stampish::Epoch(end)),
+        hours_left: Some(round_to((end - now) / 3600.0, 1)),
+        window_minutes: Some(((end - start) / 60.0) as u64),
+        elapsed_pct: Some(round_to(elapsed, 2)),
+        credits_usd: Some(round_to(left * ledger::COMMANDCODE_CREDITS_TO_USD, 2)),
+        credit_floor_usd: Some(config.credit_floor_usd),
+        note: read.get("note").and_then(Value::as_str).map(str::to_string),
+        source: Some("lane-credits.json (CommandCode billing API)".to_string()),
+        ..Pool::default()
+    })
 }
 
 struct AccountRow {
@@ -1189,3 +1322,185 @@ pub fn grok_set(env: &usage::Env, pct: f64, reset: Option<&str>, now: f64) -> Re
     ))
 }
 
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const NOW: f64 = 1_796_245_792.0;
+    const HOUR: f64 = 3600.0;
+    const DAY: f64 = 86_400.0;
+
+    fn sandbox(name: &str) -> usage::Env {
+        let home = std::env::temp_dir().join(format!(
+            "token-ladder-collect-unit-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".local/state/pacing")).unwrap();
+        let env = usage::Env::under(home);
+        std::fs::create_dir_all(&env.state).unwrap();
+        env
+    }
+
+    fn plan_window(name: &str, used: f64, resets_at: f64, length_h: f64, status: &str) -> Value {
+        json!({"name": name, "used": used, "resets_at": resets_at, "length_h": length_h, "status": status})
+    }
+
+    fn write_opencode(env: &usage::Env, measured: f64, windows: Vec<Value>) {
+        let plan = json!({"plan": "Go Plus", "measured_at": iso_utc(measured), "windows": windows});
+        std::fs::write(env.home_file(OPENCODE_PLAN_FILE), plan.to_string()).unwrap();
+    }
+
+    fn opencode_windows(five_hour: f64, weekly: f64, monthly: f64) -> Vec<Value> {
+        vec![
+            plan_window("5-hour", five_hour, NOW + 3.0 * HOUR, 5.0, "ok"),
+            plan_window("weekly", weekly, NOW + 4.0 * DAY, 168.0, "ok"),
+            plan_window("monthly", monthly, NOW + 28.0 * DAY, 720.0, "ok"),
+        ]
+    }
+
+    #[test]
+    fn fresh_opencode_plan_file_becomes_the_opencode_pool() {
+        let env = sandbox("opencode-fresh");
+        write_opencode(&env, NOW - 600.0, opencode_windows(12.0, 5.0, 2.0));
+        let pool = read_opencode(&env, &json!({}), NOW).unwrap();
+        assert_eq!(pool.state_label(), "ON");
+        assert_eq!(pool.used_pct, Some(2.0));
+        assert_eq!(pool.five_hour_used_pct, Some(12.0));
+        assert_eq!(pool.window_minutes, Some(43_200));
+        assert_eq!(pool.hours_left, Some(672.0));
+        assert_eq!(pool.reset_epoch(), Some((NOW + 28.0 * DAY) as i64));
+        assert!((pool.elapsed_pct.unwrap() - 6.67).abs() < 0.01, "{:?}", pool.elapsed_pct);
+        assert!((pool.pace_ratio.unwrap() - 0.3).abs() < 0.001, "{:?}", pool.pace_ratio);
+        assert!(crate::picker::pool_skip(Some(&pool), &Config::default()).is_none());
+    }
+
+    #[test]
+    fn opencode_window_at_the_off_line_or_limited_turns_the_pool_off() {
+        let env = sandbox("opencode-off");
+        for windows in [
+            opencode_windows(96.0, 5.0, 2.0),
+            opencode_windows(10.0, 95.0, 2.0),
+            opencode_windows(10.0, 5.0, 97.0),
+            vec![
+                plan_window("5-hour", 10.0, NOW + HOUR, 5.0, "rate_limited"),
+                plan_window("monthly", 2.0, NOW + 28.0 * DAY, 720.0, "ok"),
+            ],
+        ] {
+            write_opencode(&env, NOW - 60.0, windows);
+            let pool = read_opencode(&env, &json!({"pool_off_pct": 95}), NOW).unwrap();
+            assert_eq!(pool.state_label(), "OFF");
+            assert!(pool.is_off());
+        }
+        write_opencode(&env, NOW - 60.0, opencode_windows(10.0, 85.0, 2.0));
+        assert_eq!(read_opencode(&env, &json!({}), NOW).unwrap().state_label(), "WARN");
+        write_opencode(
+            &env,
+            NOW - 60.0,
+            vec![
+                plan_window("5-hour", 99.0, NOW - HOUR, 5.0, "rate_limited"),
+                plan_window("monthly", 2.0, NOW + 28.0 * DAY, 720.0, "ok"),
+            ],
+        );
+        let rolled = read_opencode(&env, &json!({}), NOW).unwrap();
+        assert_eq!(rolled.state_label(), "ON");
+        assert_eq!(rolled.five_hour_used_pct, Some(0.0));
+    }
+
+    #[test]
+    fn stale_or_missing_opencode_plan_file_is_ignored() {
+        let env = sandbox("opencode-stale");
+        assert!(read_opencode(&env, &json!({}), NOW).is_none());
+        write_opencode(&env, NOW - 4.0 * HOUR, opencode_windows(0.0, 5.0, 2.0));
+        assert!(read_opencode(&env, &json!({}), NOW).is_none());
+        write_opencode(
+            &env,
+            NOW - 60.0,
+            vec![plan_window("monthly", 2.0, NOW - 60.0, 720.0, "ok")],
+        );
+        assert!(read_opencode(&env, &json!({}), NOW).is_none());
+        std::fs::write(env.home_file(OPENCODE_PLAN_FILE), "not json").unwrap();
+        assert!(read_opencode(&env, &json!({}), NOW).is_none());
+    }
+
+    fn commandcode_entry(credits: f64, five_hour_exceeded: bool, weekly_exceeded: bool) -> Value {
+        json!({
+            "at": NOW - 60.0,
+            "credits": credits,
+            "period_start": NOW - 10.0 * DAY,
+            "period_end": NOW + 20.0 * DAY,
+            "windows": {
+                "fiveHour": {"cap": 14, "used": 0.5, "exceeded": five_hour_exceeded, "resetAt": (NOW + HOUR) * 1000.0},
+                "weekly": {"cap": 35, "used": 20.0, "exceeded": weekly_exceeded, "resetAt": (NOW + 3.0 * DAY) * 1000.0}
+            }
+        })
+    }
+
+    fn write_credits(env: &usage::Env, entry: Value) {
+        std::fs::write(
+            env.state_file("lane-credits.json"),
+            json!({"commandcode": entry, "vercel": {"usd": 5.0, "at": NOW}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn commandcode_credits_become_a_paced_credit_pool() {
+        let env = sandbox("commandcode-paced");
+        let config = Config::default();
+        write_credits(&env, commandcode_entry(34.65, false, false));
+        let pool = read_commandcode(&env, &config, NOW).unwrap();
+        assert_eq!(pool.state_label(), "ON");
+        assert_eq!(pool.used_pct, Some(50.5));
+        assert!((pool.elapsed_pct.unwrap() - 33.33).abs() < 0.01, "{:?}", pool.elapsed_pct);
+        assert!((pool.pace_ratio.unwrap() - 1.515).abs() < 0.001, "{:?}", pool.pace_ratio);
+        assert_eq!(pool.reset_epoch(), Some((NOW + 20.0 * DAY) as i64));
+        assert_eq!(pool.hours_left, Some(480.0));
+        assert_eq!(pool.credits_usd, Some(49.5));
+        assert_eq!(pool.credit_floor_usd, Some(config.credit_floor_usd));
+        assert!(matches!(
+            crate::picker::pool_skip(Some(&pool), &config),
+            Some(crate::domain::SkipReason::AheadOfPace { .. })
+        ));
+        write_credits(&env, commandcode_entry(63.0, false, false));
+        let calm = read_commandcode(&env, &config, NOW).unwrap();
+        assert!((calm.pace_ratio.unwrap() - 0.3).abs() < 0.001, "{:?}", calm.pace_ratio);
+        assert!(crate::picker::pool_skip(Some(&calm), &config).is_none());
+        write_credits(&env, commandcode_entry(10.0, false, false));
+        assert_eq!(read_commandcode(&env, &config, NOW).unwrap().state_label(), "WARN");
+    }
+
+    #[test]
+    fn exceeded_commandcode_windows_or_empty_credits_turn_the_pool_off() {
+        let env = sandbox("commandcode-off");
+        let config = Config::default();
+        for entry in [
+            commandcode_entry(60.0, true, false),
+            commandcode_entry(60.0, false, true),
+            commandcode_entry(0.0, false, false),
+        ] {
+            write_credits(&env, entry);
+            let pool = read_commandcode(&env, &config, NOW).unwrap();
+            assert!(pool.is_off(), "{pool:?}");
+        }
+    }
+
+    #[test]
+    fn stale_or_partial_commandcode_credits_leave_the_pool_to_the_fallback() {
+        let env = sandbox("commandcode-stale");
+        let config = Config::default();
+        assert!(read_commandcode(&env, &config, NOW).is_none());
+        let mut stale = commandcode_entry(60.0, false, false);
+        stale["at"] = json!(NOW - 7.0 * HOUR);
+        write_credits(&env, stale);
+        assert!(read_commandcode(&env, &config, NOW).is_none());
+        for key in ["credits", "period_start", "period_end", "windows"] {
+            let mut partial = commandcode_entry(60.0, false, false);
+            partial.as_object_mut().unwrap().remove(key);
+            write_credits(&env, partial);
+            assert!(read_commandcode(&env, &config, NOW).is_none(), "{key}");
+        }
+    }
+}

@@ -53,7 +53,12 @@ A worker pushes, opens or updates the PR, and exits. The parent chat owns every 
 
 Write the brief as "push, open the PR, then exit".
 
-For the default medium rung, the Cursor lane runs first while its `first_until` time is in the future (`2026-11-24T23:59:00Z`, when Valentin's Cursor plan ends). After that time the order is the table below.
+For the default medium rung the order is the table below. A lane can still be put first while its optional `first_until` time is in the future; no lane has one now.
+
+Workhorse lanes rank by how much use expires per day: a credit lane's balance over the days to its reset, or a plan lane's included allowance left (`included_allowance_usd` on the plan whose `pool` matches the lane) over the days to its window reset. `collect` writes two pools for this into `status.json`:
+
+- `opencode`: from `~/.local/state/pacing/opencode.json` (written by `opencode-read`) when it is under 3 hours old. `used_pct`, pace and reset come from the monthly window; any window at `pool_off_pct` or reported limited turns it OFF.
+- `credit:commandcode`: from the `commandcode` entry in `lane-credits.json` when it is fresh. Pace is used credits over the elapsed share of the billing period, so `plan-pick` skips CommandCode above `pace_warn_ratio`; an exceeded 5-hour or weekly window turns it OFF.
 
 | Order | Lane | Included usage / credit |
 |---|---|---|
@@ -62,7 +67,7 @@ For the default medium rung, the Cursor lane runs first while its `first_until` 
 | 3 | CommandCode GOAT | $10/month; up to $100 Flash/month, $20/5h, $50/week |
 | 4 | OpenRouter | Prepaid credit |
 | 5 | Codex / Claude | Subscription pools; lowest pace first, below 0.80x |
-| 6 | Cursor | Subscription pool; last after `first_until` |
+| 6 | Cursor | Subscription pool; last |
 
 Claude workers run through `plan-pick --run` using Sonnet 5.5 at medium effort on `medium` and Opus 5.5 at high effort on `hard`. `--lane claude` and `--lane anthropic` pin that lane when its pool is ON; OFF still refuses. The configured `orchestrator_lane` remains chat-only.
 

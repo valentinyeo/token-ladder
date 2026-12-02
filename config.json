@@ -80,7 +80,6 @@
       "lane": "cursor",
       "vendor": "cursor",
       "pool": "grok",
-      "first_until": "2026-11-24T23:59:00Z",
       "command": "~/.local/bin/cursor-agent -p --force --output-format json --model composer-2.5 \"$(cat brief.txt)\" </dev/null"
     }
   ],
@@ -132,6 +131,7 @@
     },
     {
       "name": "OpenCode Go Plus",
+      "pool": "opencode",
       "monthly_price_usd": 40,
       "included_allowance_usd": 200,
       "vendor": "opencode",
@@ -184,14 +184,7 @@
     "approved": "https://app.hypertask.ai/detail/project-4060/911",
     "floor": 10000
   },
-  "codex_resets": [
-    {
-      "expires": "2026-10-29T19:47:00+01:00"
-    },
-    {
-      "expires": "2026-11-07T00:20:00+01:00"
-    }
-  ],
+  "codex_resets": [],
   "tight_ram_free_gb": 16,
   "tight_load_per_core": 2,
   "publish": true,
