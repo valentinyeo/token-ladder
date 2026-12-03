@@ -893,9 +893,38 @@ class LadderCallTests(unittest.TestCase):
         lanes = json.loads((REPO / 'ci' / 'lanes.json').read_text(encoding='utf-8'))
         models = {lane['name']: lane['model'] for lane in lanes}
         self.assertEqual(models['vercel-ai-gateway'], 'deepseek/deepseek-v4.1-flash')
+        self.assertEqual(models['opencode-go-zai'], 'glm-5.3-flash')
         self.assertEqual(models['vercel-ai-gateway-zai'], 'zai/glm-5.3-flash')
         self.assertEqual(models['openrouter'], 'deepseek/deepseek-v4.1-flash-1017')
         self.assertNotIn('deepseek', models)
+
+    def test_both_opencode_lanes_send_the_session_header(self):
+        StubHandler.last_headers = []
+        server, port = run_server({
+            '/v1/chat/completions': (200, {
+                'choices': [{'message': {'content': 'ok'}}],
+            }, None),
+        })
+        self.addCleanup(server.shutdown)
+        expected = os.environ.get('GITHUB_RUN_ID') or 'token-ladder-ladder-call'
+        for name in ('opencode-go', 'opencode-go-zai'):
+            with self.subTest(name=name):
+                lanes = [{
+                    'name': name,
+                    'key_env': 'OPENCODE_API_KEY',
+                    'url': f'http://127.0.0.1:{port}/v1/chat/completions',
+                    'model': 'glm-5.3-flash',
+                }]
+                with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as fh:
+                    json.dump(lanes, fh)
+                    lanes_path = fh.name
+                self.addCleanup(lambda path=lanes_path: os.unlink(path))
+                result = ladder_call({'OPENCODE_API_KEY': 'k'},
+                                     {'messages': [{'role': 'user', 'content': 'hi'}]},
+                                     lanes_file=lanes_path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                headers = {key.lower(): value for key, value in StubHandler.last_headers[-1].items()}
+                self.assertEqual(headers.get('x-opencode-session'), expected)
 
     def test_lane_without_gateway_key_sends_no_provider_options(self):
         StubHandler.last_bodies = []
@@ -1194,7 +1223,7 @@ class VisionTests(unittest.TestCase):
         vision = {lane['name'] for lane in lanes if lane.get('vision')}
         self.assertEqual(
             vision,
-            {'opencode-go', 'vercel-ai-gateway', 'vercel-ai-gateway-zai', 'openrouter', 'google'},
+            {'opencode-go', 'vercel-ai-gateway', 'opencode-go-zai', 'vercel-ai-gateway-zai', 'openrouter', 'google'},
         )
         cursor = [lane for lane in lanes if lane['name'] == 'cursor'][0]
         self.assertFalse(cursor.get('vision'))

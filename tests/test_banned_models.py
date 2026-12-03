@@ -58,6 +58,7 @@ def texts():
 LANE_ORDER = [
     "opencode-go",
     "vercel-ai-gateway",
+    "opencode-go-zai",
     "vercel-ai-gateway-zai",
     "openrouter",
     "google",

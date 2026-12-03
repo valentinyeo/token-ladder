@@ -7,7 +7,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 ACTION = REPO / '.github/actions/ladder-agent'
-LANES = ('opencode-go', 'vercel-ai-gateway', 'vercel-ai-gateway-zai', 'openrouter')
+LANES = ('opencode-go', 'vercel-ai-gateway', 'opencode-go-zai', 'vercel-ai-gateway-zai', 'openrouter')
 FAKE_PI = '''#!/usr/bin/env python3
 import json
 import os
@@ -96,7 +96,7 @@ class LadderAgentTests(unittest.TestCase):
         self.assertFalse(Path(calls[0]['agent_dir']).exists())
 
     def test_402_429_and_empty_fall_through_even_with_exit_zero(self):
-        result, meta, calls = self.run_agent(dict(zip(LANES, ('402', '429', 'empty', 'ok'))))
+        result, meta, calls = self.run_agent(dict(zip(LANES, ('402', '429', 'empty', 'empty', 'ok'))))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call['lane'] for call in calls], list(LANES))
         self.assertEqual(meta['lane'], 'openrouter')
@@ -107,8 +107,21 @@ class LadderAgentTests(unittest.TestCase):
         self.env['EXCLUDE_FAMILIES'] = 'deepseek,openai'
         result, meta, calls = self.run_agent()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([call['lane'] for call in calls], ['vercel-ai-gateway-zai'])
-        self.assertEqual(meta['model'], 'zai/glm-5.3-flash')
+        self.assertEqual([call['lane'] for call in calls], ['opencode-go-zai'])
+        self.assertEqual(meta['model'], 'glm-5.3-flash')
+
+    def test_flat_rate_zai_lane_is_configured_as_zai_with_the_session_header(self):
+        result, meta, calls = self.run_agent(args=('--exclude-families', 'deepseek'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call['lane'] for call in calls], ['opencode-go-zai'])
+        self.assertEqual(meta['model'], 'glm-5.3-flash')
+        provider = calls[0]['config']['providers']['opencode-go-zai']
+        self.assertEqual(provider['apiKey'], 'OPENCODE_API_KEY')
+        self.assertEqual(provider['baseUrl'], 'https://opencode.ai/inference/go/v1')
+        self.assertEqual(provider['headers'],
+                         {'x-opencode-session': os.environ.get('GITHUB_RUN_ID', 'token-ladder-agent')})
+        self.assertEqual(provider['models'][0]['id'], 'glm-5.3-flash')
+        self.assertEqual(provider['models'][0]['compat']['thinkingFormat'], 'zai')
 
     def test_cli_exclusions_and_unknown_family_fail_closed(self):
         result, meta, calls = self.run_agent(args=('--exclude-families', 'deepseek,zai'))
@@ -132,7 +145,7 @@ class LadderAgentTests(unittest.TestCase):
     def test_all_exhausted_fails_with_empty_answer(self):
         result, meta, calls = self.run_agent({name: '429' for name in LANES})
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertEqual(meta['exit-code'], 3)
         self.assertEqual(Path(meta['answer-file']).read_text(), '')
         self.assertIn('no lane answered', result.stderr)
@@ -148,11 +161,12 @@ class LadderAgentTests(unittest.TestCase):
                 self.assertEqual(Path(meta['answer-file']).read_text(), '')
 
     def test_stderr_rate_limit_and_timeout_fall_through(self):
-        result, meta, calls = self.run_agent({'opencode-go': 'stderr429', 'vercel-ai-gateway': 'timeout'},
+        result, meta, calls = self.run_agent({'opencode-go': 'stderr429', 'vercel-ai-gateway': 'timeout',
+                                              'opencode-go-zai': '429'},
                                              args=('--timeout-seconds', '1'))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(meta['lane'], 'vercel-ai-gateway-zai')
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
 
     def test_recovered_provider_error_uses_final_answer(self):
         result, meta, calls = self.run_agent({'opencode-go': 'recovered'})

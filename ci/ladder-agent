@@ -12,7 +12,7 @@ from pathlib import Path
 from model_families import filter_lanes, model_family
 
 ROOT = Path(__file__).resolve().parents[1]
-LANES = ('opencode-go', 'vercel-ai-gateway', 'vercel-ai-gateway-zai', 'openrouter')
+LANES = ('opencode-go', 'vercel-ai-gateway', 'opencode-go-zai', 'vercel-ai-gateway-zai', 'openrouter')
 RETRYABLE = re.compile(
     r'\b(?:401|402|403|404|408|425|429|5\d\d)\b|payment required|'
     r'insufficient[ _](?:balance|credits?|funds|quota)|rate[ _-]?limit|'
@@ -64,7 +64,7 @@ def configure(agent_dir, lane):
                        'maxTokensField': 'max_tokens', 'supportsDeveloperRole': False},
         }],
     }
-    if lane['name'] == 'opencode-go':
+    if lane['name'].startswith('opencode-go'):
         provider['headers'] = {'x-opencode-session': os.environ.get('GITHUB_RUN_ID', 'token-ladder-agent')}
     (agent_dir / 'models.json').write_text(json.dumps({'providers': {lane['name']: provider}}))
     (agent_dir / 'settings.json').write_text(json.dumps({

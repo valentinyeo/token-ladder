@@ -12,15 +12,16 @@ class StubHandler(BaseHTTPRequestHandler):
             print(json.dumps({'path': self.path, 'body': body, 'headers': dict(self.headers)}), file=log)
         messages = body['messages']
         prompt = str(next(message['content'] for message in reversed(messages) if message['role'] == 'user'))
-        if self.path.startswith('/opencode-go/') or self.path.startswith('/vercel-ai-gateway/'):
-            self.send_response(402 if self.path.startswith('/opencode-go/') else 429)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(b'{"error":{"message":"provider unavailable"}}')
-            return
+        lane = self.path.split('/')[1]
         if 'glm-task' in prompt:
             delta, finish = {'content': 'glm-ok'}, 'stop'
-        elif self.path.startswith('/vercel-ai-gateway-zai/'):
+        elif lane in ('opencode-go', 'opencode-go-zai'):
+            self.refuse(402)
+            return
+        elif lane == 'vercel-ai-gateway':
+            self.refuse(429)
+            return
+        elif lane == 'vercel-ai-gateway-zai':
             delta, finish = {'content': ''}, 'stop'
         elif 'child-task' in prompt:
             delta, finish = {'content': 'child-ok'}, 'stop'
@@ -48,6 +49,12 @@ class StubHandler(BaseHTTPRequestHandler):
         for chunk in chunks:
             self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
         self.wfile.write(b'data: [DONE]\n\n')
+
+    def refuse(self, status):
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"error":{"message":"provider unavailable"}}')
 
     def log_message(self, *_):
         pass
