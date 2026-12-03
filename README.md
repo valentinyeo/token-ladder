@@ -640,6 +640,7 @@ Marked lanes, from each provider's own model list on 2026-11-24:
 |---|---|---|
 | `opencode-go` | `deepseek-v4.1-flash` | `image/jpeg`, `image/png`, `image/gif`, `image/webp` input |
 | `vercel-ai-gateway` | `deepseek/deepseek-v4.1-flash` | `text, image, pdf` input, `vision` tag |
+| `opencode-go-zai` | `glm-5.3-flash` | same OpenCode Go endpoint, `image/jpeg`, `image/png`, `image/gif`, `image/webp` input |
 | `vercel-ai-gateway-zai` | `zai/glm-5.3-flash` | `text, image, video` input, `vision` tag |
 | `openrouter` | `deepseek/deepseek-v4.1-flash-1017` | model is `text+image->text`; StreamLake publishes no endpoint flag |
 | `google` | `gemini-2.5-flash` | OpenAI-compatibility docs show `image_url` data URLs |
@@ -718,8 +719,9 @@ skills and Pi extensions remain enabled. Translate Claude-specific tool or
 subagent instructions to Pi equivalents when moving a prompt.
 
 It tries keyed lanes in this order: `opencode-go`, `vercel-ai-gateway`
-(DeepSeek), `vercel-ai-gateway-zai` (GLM), then `openrouter`. Models and provider
-pins come from `ci/lanes.json`. Both Vercel lanes stay on Token Pass;
+(DeepSeek), `opencode-go-zai` (GLM on the flat-rate OpenCode Go subscription),
+`vercel-ai-gateway-zai` (GLM on Token Pass), then `openrouter`. Models and
+provider pins come from `ci/lanes.json`. Both Vercel lanes stay on Token Pass;
 OpenRouter stays on StreamLake with provider fallback disabled.
 Missing keys, exhausted credit, rate limits, unavailable providers, timeouts
 and empty final answers move to the next lane. Structured provider failures

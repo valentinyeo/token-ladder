@@ -30,6 +30,7 @@ jobs:
           base="http://127.0.0.1:${port}"
           echo "LADDER_CALL_URL_VERCEL_AI_GATEWAY=${base}/v1/chat/completions" >> "$GITHUB_ENV"
           echo "LADDER_CALL_URL_OPENCODE_GO=${base}/zen/go/v1/chat/completions" >> "$GITHUB_ENV"
+          echo "LADDER_CALL_URL_OPENCODE_GO_ZAI=${base}/zen/go/v1/chat/completions" >> "$GITHUB_ENV"
       - name: Prepare request
         run: echo '{"messages":[{"role":"user","content":"hi"}]}' > /tmp/ladder-request.json
       - name: ladder-call action
@@ -106,7 +107,7 @@ jobs:
             sleep 0.1
           done
           base="http://127.0.0.1:$(cat /tmp/agent-stub-port)"
-          for lane in OPENCODE_GO VERCEL_AI_GATEWAY VERCEL_AI_GATEWAY_ZAI OPENROUTER; do
+          for lane in OPENCODE_GO VERCEL_AI_GATEWAY OPENCODE_GO_ZAI VERCEL_AI_GATEWAY_ZAI OPENROUTER; do
             slug="$(echo "$lane" | tr '[:upper:]_' '[:lower:]-')"
             echo "LADDER_AGENT_URL_${lane}=${base}/${slug}/chat/completions" >> "$GITHUB_ENV"
           done
@@ -142,8 +143,8 @@ jobs:
           from pathlib import Path
           requests = [json.loads(line) for line in Path('/tmp/agent-requests.jsonl').read_text().splitlines()]
           paths = [request['path'].split('/')[1] for request in requests]
-          assert paths[:3] == ['opencode-go', 'vercel-ai-gateway', 'vercel-ai-gateway-zai'], paths
-          assert paths[3:] == ['openrouter'] * 4, paths
+          assert paths[:4] == ['opencode-go', 'vercel-ai-gateway', 'opencode-go-zai', 'vercel-ai-gateway-zai'], paths
+          assert paths[4:] == ['openrouter'] * 4, paths
           for request in requests:
               body = request['body']
               if request['path'].startswith('/vercel'):
@@ -172,7 +173,7 @@ jobs:
           FIRST_ANSWER: ${{ steps.agent.outputs.answer-file }}
         run: |
           set -euo pipefail
-          test "$LANE" = vercel-ai-gateway-zai
+          test "$LANE" = opencode-go-zai
           test "$CODE" = 0
           test "$(cat "$ANSWER")" = glm-ok
           test "$ANSWER" != "$FIRST_ANSWER"
@@ -181,8 +182,8 @@ jobs:
           import json
           from pathlib import Path
           requests = [json.loads(line) for line in Path('/tmp/agent-requests.jsonl').read_text().splitlines()]
-          assert len(requests) == 8, len(requests)
-          assert requests[-1]['body']['model'] == 'zai/glm-5.3-flash', requests[-1]
+          assert len(requests) == 9, len(requests)
+          assert requests[-1]['body']['model'] == 'glm-5.3-flash', requests[-1]
           PY
       - name: Stop agent stub server
         if: always()

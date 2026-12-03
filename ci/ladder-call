@@ -256,7 +256,7 @@ def call_lane(lane, key, body):
     }
     if lane['name'] == 'vercel-ai-gateway':
         headers['ai-reporting-tags'] = ','.join(gateway_tags(os.environ))
-    if lane['name'] == 'opencode-go':
+    if lane['name'].startswith('opencode-go'):
         if os.environ.get('GITHUB_RUN_ID'):
             headers['x-opencode-session'] = os.environ['GITHUB_RUN_ID']
         else:
