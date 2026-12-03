@@ -343,6 +343,10 @@ pub struct Config {
     #[serde(default)]
     pub orchestrator_lane: Option<String>,
     #[serde(default)]
+    pub orchestrator_reserve_pct: Option<f64>,
+    #[serde(default)]
+    pub orchestrator_worker_rungs: Option<Vec<String>>,
+    #[serde(default)]
     pub lanes: Vec<LaneSpec>,
     #[serde(default)]
     pub rungs: RungTable,
@@ -428,6 +432,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             orchestrator_lane: None,
+            orchestrator_reserve_pct: None,
+            orchestrator_worker_rungs: None,
             lanes: Vec::new(),
             rungs: RungTable::default(),
             plans: Vec::new(),
@@ -463,6 +469,58 @@ impl Config {
     pub fn is_orchestrator_lane(&self, lane: &LaneSpec) -> bool {
         lane.chat_only
             || self.orchestrator_lane_name().is_some_and(|name| name.eq_ignore_ascii_case(&lane.lane))
+    }
+
+    pub fn orchestrator_worker_ceiling(&self) -> Option<f64> {
+        self.orchestrator_reserve_pct
+            .filter(|pct| pct.is_finite())
+            .map(|pct| 100.0 - pct.clamp(0.0, 100.0))
+    }
+
+    fn orchestrator_rung_opens(&self, rung: Option<&str>) -> bool {
+        let Some(rung) = rung.map(str::trim) else {
+            return false;
+        };
+        match self.orchestrator_worker_rungs.as_deref().filter(|rungs| !rungs.is_empty()) {
+            Some(rungs) => rungs.iter().any(|name| name.trim().eq_ignore_ascii_case(rung)),
+            None => rung.eq_ignore_ascii_case("hard"),
+        }
+    }
+
+    fn pool_marked_chat_only(&self, pool: Option<&str>) -> bool {
+        let Some(pool) = pool else {
+            return false;
+        };
+        self.lanes
+            .iter()
+            .any(|lane| lane.chat_only && lane.pool.as_deref() == Some(pool))
+            || self
+                .plans
+                .iter()
+                .any(|plan| plan.chat_only && plan.pool.as_deref() == Some(pool))
+    }
+
+    pub fn orchestrator_reserve_applies(&self, lane: &LaneSpec, rung: Option<&str>) -> bool {
+        self.is_orchestrator_lane(lane)
+            && !lane.chat_only
+            && !self.pool_marked_chat_only(lane.pool.as_deref())
+            && self.orchestrator_worker_ceiling().is_some()
+            && self.orchestrator_rung_opens(rung)
+    }
+
+    pub fn orchestrator_allows_worker(
+        &self,
+        lane: &LaneSpec,
+        rung: Option<&str>,
+        used_pct: Option<f64>,
+    ) -> bool {
+        if !self.orchestrator_reserve_applies(lane, rung) {
+            return false;
+        }
+        match (used_pct.filter(|used| used.is_finite()), self.orchestrator_worker_ceiling()) {
+            (Some(used), Some(ceiling)) => used < ceiling,
+            _ => false,
+        }
     }
 
     pub fn is_orchestrator_pool(&self, pool: &str) -> bool {
@@ -1187,11 +1245,92 @@ mod tests {
     }
 
     #[test]
+    fn orchestrator_reserve_opens_the_lane_only_on_allowed_rungs_below_the_ceiling() {
+        let mut config = repo_config();
+        let neon = config.lane("antigravity").unwrap();
+        assert_eq!(config.orchestrator_reserve_pct, Some(30.0));
+        assert_eq!(config.orchestrator_worker_rungs, Some(vec!["hard".to_string()]));
+        assert_eq!(config.orchestrator_worker_ceiling(), Some(70.0));
+        assert!(config.orchestrator_allows_worker(&neon, Some("hard"), Some(40.0)));
+        assert!(config.orchestrator_allows_worker(&neon, Some(" HARD "), Some(69.9)));
+        for used in [Some(70.0), Some(75.0), None, Some(f64::NAN)] {
+            assert!(!config.orchestrator_allows_worker(&neon, Some("hard"), used), "{used:?}");
+        }
+        for rung in [Some("light"), Some("medium"), None] {
+            assert!(!config.orchestrator_allows_worker(&neon, rung, Some(10.0)), "{rung:?}");
+        }
+        let codex = config.lane("codex").unwrap();
+        assert!(!config.orchestrator_allows_worker(&codex, Some("hard"), Some(10.0)));
+
+        config.orchestrator_worker_rungs = None;
+        assert!(config.orchestrator_allows_worker(&neon, Some("hard"), Some(10.0)));
+        assert!(!config.orchestrator_allows_worker(&neon, Some("medium"), Some(10.0)));
+        config.orchestrator_worker_rungs = Some(Vec::new());
+        assert!(config.orchestrator_allows_worker(&neon, Some("hard"), Some(10.0)));
+        assert!(!config.orchestrator_allows_worker(&neon, Some("medium"), Some(10.0)));
+        config.orchestrator_worker_rungs = Some(vec!["Medium".to_string(), "hard".to_string()]);
+        assert!(config.orchestrator_allows_worker(&neon, Some("medium"), Some(10.0)));
+        assert!(!config.orchestrator_allows_worker(&neon, Some("light"), Some(10.0)));
+
+        for (reserve, used, allowed) in [
+            (0.0, 99.0, true),
+            (-5.0, 99.0, true),
+            (100.0, 0.0, false),
+            (150.0, 0.0, false),
+        ] {
+            config.orchestrator_reserve_pct = Some(reserve);
+            assert_eq!(config.orchestrator_allows_worker(&neon, Some("hard"), Some(used)), allowed, "{reserve}");
+        }
+        config.orchestrator_reserve_pct = Some(f64::NAN);
+        assert_eq!(config.orchestrator_worker_ceiling(), None);
+        assert!(!config.orchestrator_allows_worker(&neon, Some("hard"), Some(10.0)));
+
+        config.orchestrator_reserve_pct = Some(30.0);
+        let mut flagged = neon.clone();
+        flagged.chat_only = true;
+        assert!(!config.orchestrator_allows_worker(&flagged, Some("hard"), Some(10.0)));
+        config.plans.iter_mut().find(|plan| plan.pool.as_deref() == Some("google")).unwrap().chat_only = true;
+        assert!(!config.orchestrator_allows_worker(&neon, Some("hard"), Some(10.0)));
+    }
+
+    #[test]
+    fn configs_without_a_reserve_keep_the_orchestrator_chat_only() {
+        let config: Config = serde_json::from_str(
+            r#"{"orchestrator_lane": "antigravity",
+                "lanes": [{"lane": "antigravity", "pool": "google", "command": "agy"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(config.orchestrator_reserve_pct, None);
+        assert_eq!(config.orchestrator_worker_rungs, None);
+        assert_eq!(Config::default().orchestrator_reserve_pct, None);
+        let neon = config.lane("antigravity").unwrap();
+        for rung in ["light", "medium", "hard"] {
+            assert!(!config.orchestrator_allows_worker(&neon, Some(rung), Some(0.0)));
+        }
+        let parsed: Config =
+            serde_json::from_str(r#"{"orchestrator_reserve_pct": 30, "orchestrator_worker_rungs": ["hard"]}"#).unwrap();
+        assert_eq!(parsed.orchestrator_reserve_pct, Some(30.0));
+        assert_eq!(parsed.orchestrator_worker_rungs, Some(vec!["hard".to_string()]));
+    }
+
+    #[test]
     fn repo_config_carries_rungs_and_plans() {
         let config = repo_config();
         assert!(config.rungs.configured());
         assert_eq!(config.rungs.lanes(Rung::Hard)[0].lane, "codex");
         assert!(config.rungs.lanes(Rung::Medium).len() >= 5);
+        for rung in [Rung::Light, Rung::Medium] {
+            let names: Vec<&str> = config.rungs.lanes(rung).iter().map(|item| item.lane.as_str()).collect();
+            assert_eq!(&names[..2], ["opencode", "commandcode"], "{rung}");
+            for retired in ["vercel", "vercel-zai", "openrouter", "cursor"] {
+                assert!(!names.contains(&retired), "{rung} still lists {retired}");
+            }
+        }
+        assert!(config
+            .rungs
+            .lanes(Rung::Hard)
+            .iter()
+            .any(|item| item.lane == "antigravity" && item.model.as_deref() == Some("gemini-4-neon-high")));
         assert_eq!(config.plan("anthropic").unwrap().pool.as_deref(), Some("claude"));
         assert_eq!(config.loop_interval.base_seconds, 7200);
         assert_eq!(config.codex_credits.floor, Some(10000.0));

@@ -1,5 +1,7 @@
 {
   "orchestrator_lane": "antigravity",
+  "orchestrator_reserve_pct": 30,
+  "orchestrator_worker_rungs": ["hard"],
   "grok_stale_hours": 3,
   "opencode_reader_command": ["python3", "~/projects/poteto-2-advisor/bin/opencode-read"],
   "opencode_credit_floor_usd": 2,
@@ -216,19 +218,7 @@
         "effort": "low"
       },
       {
-        "lane": "vercel",
-        "effort": "low"
-      },
-      {
         "lane": "commandcode",
-        "effort": "low"
-      },
-      {
-        "lane": "openrouter",
-        "effort": "low"
-      },
-      {
-        "lane": "vercel-zai",
         "effort": "low"
       },
       {
@@ -252,16 +242,7 @@
         "lane": "opencode"
       },
       {
-        "lane": "vercel"
-      },
-      {
         "lane": "commandcode"
-      },
-      {
-        "lane": "openrouter"
-      },
-      {
-        "lane": "vercel-zai"
       },
       {
         "lane": "codex",
@@ -276,9 +257,6 @@
       {
         "lane": "antigravity",
         "model": "gemini-4-neon-medium"
-      },
-      {
-        "lane": "cursor"
       }
     ],
     "hard": [

@@ -86,6 +86,7 @@ impl FromStr for Rung {
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum SkipReason {
     OrchestratorOnly,
+    ChatReserve { used_pct: f64, ceiling_pct: f64 },
     BelowCreditFloor { remaining_usd: f64, floor_usd: f64 },
     LimitedUntil { until_epoch: i64, note: String },
     PoolOff { note: String },
@@ -105,6 +106,15 @@ impl fmt::Display for SkipReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SkipReason::OrchestratorOnly => f.write_str("chat-only pool, never workers"),
+            SkipReason::ChatReserve {
+                used_pct,
+                ceiling_pct,
+            } => write!(
+                f,
+                "chat reserve: {}% weekly used, workers only below {}%",
+                trim_float(*used_pct),
+                trim_float(*ceiling_pct)
+            ),
             SkipReason::BelowCreditFloor {
                 remaining_usd,
                 floor_usd,
@@ -410,6 +420,14 @@ mod tests {
         assert_eq!(
             SkipReason::NotInRung { rung: Rung::Light }.to_string(),
             "not in rung light"
+        );
+        assert_eq!(
+            SkipReason::ChatReserve {
+                used_pct: 72.5,
+                ceiling_pct: 70.0
+            }
+            .to_string(),
+            "chat reserve: 72.5% weekly used, workers only below 70%"
         );
         assert_eq!(
             SkipReason::BelowCreditFloor {
