@@ -893,6 +893,9 @@ class LadderCallTests(unittest.TestCase):
         lanes = json.loads((REPO / 'ci' / 'lanes.json').read_text(encoding='utf-8'))
         models = {lane['name']: lane['model'] for lane in lanes}
         self.assertEqual(models['vercel-ai-gateway'], 'deepseek/deepseek-v4.1-flash')
+        self.assertEqual(models['opencode-go-zai'], 'glm-5.3-flash')
+        names = [lane['name'] for lane in lanes]
+        self.assertLess(names.index('opencode-go-zai'), names.index('vercel-ai-gateway-zai'))
         self.assertEqual(models['vercel-ai-gateway-zai'], 'zai/glm-5.3-flash')
         self.assertEqual(models['openrouter'], 'deepseek/deepseek-v4.1-flash-1017')
         self.assertNotIn('deepseek', models)
@@ -1194,7 +1197,7 @@ class VisionTests(unittest.TestCase):
         vision = {lane['name'] for lane in lanes if lane.get('vision')}
         self.assertEqual(
             vision,
-            {'opencode-go', 'vercel-ai-gateway', 'vercel-ai-gateway-zai', 'openrouter', 'google'},
+            {'opencode-go', 'opencode-go-zai', 'vercel-ai-gateway', 'vercel-ai-gateway-zai', 'openrouter', 'google'},
         )
         cursor = [lane for lane in lanes if lane['name'] == 'cursor'][0]
         self.assertFalse(cursor.get('vision'))

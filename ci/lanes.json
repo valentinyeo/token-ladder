@@ -7,6 +7,13 @@
     "vision": true
   },
   {
+    "name": "opencode-go-zai",
+    "key_env": "OPENCODE_API_KEY",
+    "url": "https://opencode.ai/inference/go/v1/chat/completions",
+    "model": "glm-5.3-flash",
+    "vision": true
+  },
+  {
     "name": "vercel-ai-gateway",
     "key_env": "AI_GATEWAY_API_KEY",
     "url": "https://ai-gateway.vercel.sh/v1/chat/completions",

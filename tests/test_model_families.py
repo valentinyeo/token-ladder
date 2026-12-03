@@ -50,7 +50,7 @@ class ModelFamilyTests(unittest.TestCase):
     def test_all_current_lanes_have_known_families(self):
         lanes = json.loads((REPO / 'ci' / 'lanes.json').read_text())
         self.assertEqual([model_family(lane['model']) for lane in lanes],
-                         ['deepseek', 'deepseek', 'zai', 'deepseek', 'google', 'cursor'])
+                         ['deepseek', 'zai', 'deepseek', 'zai', 'deepseek', 'google', 'cursor'])
 
 
 class ZaiJudgeLaneTests(unittest.TestCase):
@@ -77,7 +77,7 @@ class ZaiJudgeLaneTests(unittest.TestCase):
 
     def test_deepseek_authored_pr_is_judged_by_the_zai_lane(self):
         kept = filter_lanes(self.lanes, {'deepseek'})
-        self.assertEqual(kept[0]['name'], 'vercel-ai-gateway-zai')
+        self.assertIn('vercel-ai-gateway-zai', [lane['name'] for lane in kept])
         self.assertEqual(model_family(kept[0]['model']), 'zai')
 
     def test_zai_authored_pr_excludes_the_zai_judge_lane(self):
@@ -114,12 +114,12 @@ class LaneFilterTests(unittest.TestCase):
     def test_deepseek_excludes_every_provider_for_that_family(self):
         kept = filter_lanes(self.lanes, {'deepseek'})
         self.assertEqual([lane['name'] for lane in kept],
-                         ['vercel-ai-gateway-zai', 'google', 'cursor'])
-        self.assertEqual(len(self.lanes), 6)
+                         ['opencode-go-zai', 'vercel-ai-gateway-zai', 'google', 'cursor'])
+        self.assertEqual(len(self.lanes), 7)
 
     def test_multiple_authors_exclude_multiple_families(self):
         kept = filter_lanes(self.lanes, {'deepseek', 'google'})
-        self.assertEqual([lane['name'] for lane in kept], ['vercel-ai-gateway-zai', 'cursor'])
+        self.assertEqual([lane['name'] for lane in kept], ['opencode-go-zai', 'vercel-ai-gateway-zai', 'cursor'])
 
     def test_no_exclusions_preserves_order_and_unknown_models(self):
         self.lanes.append({'name': 'future', 'model': 'unknown/model'})
