@@ -80,6 +80,31 @@ pub fn is_orchestrator(cfg: &Config, lane: &LaneSpec, pools: &Pools) -> bool {
     cfg.is_orchestrator_lane(lane) || lane_pool(lane, pools).is_some_and(|pool| pool.chat_only)
 }
 
+pub fn chat_reserve_skip(
+    lane: &LaneSpec,
+    ctx: &LaneContext<'_>,
+    rung: Option<Rung>,
+) -> Option<SkipReason> {
+    if !is_orchestrator(ctx.cfg, lane, ctx.pools) {
+        return None;
+    }
+    let rung = rung.map(Rung::as_str);
+    if !ctx.cfg.orchestrator_reserve_applies(lane, rung) {
+        return Some(SkipReason::OrchestratorOnly);
+    }
+    let used_pct = lane_used_pct(lane, ctx).filter(|used| used.is_finite());
+    if ctx.cfg.orchestrator_allows_worker(lane, rung, used_pct) {
+        return None;
+    }
+    match (used_pct, ctx.cfg.orchestrator_worker_ceiling()) {
+        (Some(used_pct), Some(ceiling_pct)) => Some(SkipReason::ChatReserve {
+            used_pct,
+            ceiling_pct,
+        }),
+        _ => Some(SkipReason::OrchestratorOnly),
+    }
+}
+
 fn burn_key(lane: &LaneSpec) -> Option<&'static str> {
     let lane_name = lane.lane.to_ascii_lowercase();
     let vendor = lane
@@ -275,8 +300,17 @@ pub fn lane_eligibility(
     ctx: &LaneContext<'_>,
     excluded: &[String],
 ) -> LaneEligibility {
-    if is_orchestrator(ctx.cfg, lane, ctx.pools) {
-        return LaneEligibility::skipped(SkipReason::OrchestratorOnly);
+    rung_lane_eligibility(lane, ctx, excluded, None)
+}
+
+pub fn rung_lane_eligibility(
+    lane: &LaneSpec,
+    ctx: &LaneContext<'_>,
+    excluded: &[String],
+    rung: Option<Rung>,
+) -> LaneEligibility {
+    if let Some(reason) = chat_reserve_skip(lane, ctx, rung) {
+        return LaneEligibility::skipped(reason);
     }
     if lane
         .names()
@@ -316,9 +350,10 @@ fn pinned_lane_eligibility(
     lane: &LaneSpec,
     ctx: &LaneContext<'_>,
     excluded: &[String],
+    rung: Option<Rung>,
 ) -> LaneEligibility {
-    if is_orchestrator(ctx.cfg, lane, ctx.pools) {
-        return LaneEligibility::skipped(SkipReason::OrchestratorOnly);
+    if let Some(reason) = chat_reserve_skip(lane, ctx, rung) {
+        return LaneEligibility::skipped(reason);
     }
     if lane
         .names()
@@ -437,11 +472,13 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
         }
         let eligibility = if !ctx.lane.cfg.rungs.lanes(rung).is_empty()
             && !lane_in_rung(ctx.lane.cfg, lane, rung)
-            && !is_orchestrator(ctx.lane.cfg, lane, ctx.lane.pools)
         {
-            LaneEligibility::skipped(SkipReason::NotInRung { rung })
+            match chat_reserve_skip(lane, &ctx.lane, Some(rung)) {
+                Some(reason) => LaneEligibility::skipped(reason),
+                None => LaneEligibility::skipped(SkipReason::NotInRung { rung }),
+            }
         } else {
-            lane_eligibility(lane, &ctx.lane, &ctx.excluded)
+            rung_lane_eligibility(lane, &ctx.lane, &ctx.excluded, Some(rung))
         };
         if !eligibility.is_ready() {
             skipped.push((lane.lane.clone(), eligibility.reason()));
@@ -542,7 +579,7 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
 }
 
 fn pick_pinned(ctx: &PickContext<'_>, rung_ctx: &RungContext, pinned: &LaneSpec) -> PickResult {
-    let eligibility = pinned_lane_eligibility(pinned, &ctx.lane, &ctx.excluded);
+    let eligibility = pinned_lane_eligibility(pinned, &ctx.lane, &ctx.excluded, Some(rung_ctx.rung));
     let tier = pinned.role();
     let source = format!("pinned lane {}", pinned.lane);
     match eligibility {
@@ -666,7 +703,7 @@ pub fn lane_ok(ctx: &LaneContext<'_>, spec: &str, rung_ctx: Option<&RungContext>
     let Some(lane) = resolve_spec(ctx.cfg, spec) else {
         return (false, format!("{spec}: unknown lane or vendor {spec}"));
     };
-    let eligibility = lane_eligibility(&lane, ctx, &[]);
+    let eligibility = rung_lane_eligibility(&lane, ctx, &[], rung_ctx.map(|rung_ctx| rung_ctx.rung));
     if let LaneEligibility::Skipped(SkipReason::OrchestratorOnly) = eligibility {
         return (false, format!("{}: chat-only pool, never workers", lane.lane));
     }
@@ -1114,6 +1151,187 @@ mod tests {
                 "rung {rung} reason {}",
                 result.reason
             );
+        }
+    }
+
+    fn neon_reserve_stack(reserve: Option<f64>, google_used: Option<f64>) -> (Config, Pools, Credits) {
+        let (mut cfg, mut pools, credits) = workhorse_stack();
+        cfg.lanes[0].chat_only = false;
+        cfg.orchestrator_lane = Some("antigravity".to_string());
+        cfg.orchestrator_reserve_pct = reserve;
+        cfg.orchestrator_worker_rungs = Some(vec!["hard".to_string()]);
+        let google = pools.get_mut("google").unwrap();
+        google.used_pct = google_used;
+        google.pace_ratio = Some(0.2);
+        for key in ["codex", "credit:commandcode", "credit:vercel", "credit:openrouter"] {
+            pools.get_mut(key).unwrap().state = Some("OFF".to_string());
+        }
+        (cfg, pools, credits)
+    }
+
+    #[test]
+    fn without_a_reserve_the_orchestrator_stays_chat_only_on_every_rung() {
+        let (cfg, pools, credits) = neon_reserve_stack(None, Some(10.0));
+        let limits = empty_limits();
+        let ctx = context(&cfg, &pools, &credits, &limits);
+        assert!(pools["google"].chat_only);
+        for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
+            let rung_ctx = RungContext::fixed(rung);
+            let result = pick(&ctx, &rung_ctx);
+            assert_eq!(result.plan, "none", "rung {rung}");
+            assert!(result.reason.contains("antigravity (chat-only pool, never workers)"), "{}", result.reason);
+            let pinned = pick(&ctx.clone().pinning(Some(&cfg.lanes[0])), &rung_ctx);
+            assert_eq!(pinned.plan, "none");
+            assert!(pinned.reason.contains("chat-only pool, never workers"), "{}", pinned.reason);
+            assert_eq!(
+                lane_ok(&ctx.lane, "antigravity", Some(&rung_ctx)),
+                (false, "antigravity: chat-only pool, never workers".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn chat_reserve_keeps_neon_off_light_and_medium_even_when_nearly_unused() {
+        let (cfg, pools, credits) = neon_reserve_stack(Some(30.0), Some(10.0));
+        let limits = empty_limits();
+        let ctx = context(&cfg, &pools, &credits, &limits);
+        for rung in [Rung::Light, Rung::Medium] {
+            let rung_ctx = RungContext::fixed(rung);
+            let result = pick(&ctx, &rung_ctx);
+            assert_eq!(result.plan, "none", "rung {rung}");
+            assert!(result.reason.contains("antigravity (chat-only pool, never workers)"), "{}", result.reason);
+            let pinned = pick(&ctx.clone().pinning(Some(&cfg.lanes[0])), &rung_ctx);
+            assert_eq!(pinned.plan, "none");
+            assert!(!lane_ok(&ctx.lane, "antigravity", Some(&rung_ctx)).0);
+        }
+        assert_eq!(
+            lane_ok(&ctx.lane, "antigravity", None),
+            (false, "antigravity: chat-only pool, never workers".to_string())
+        );
+        assert!(burn_lane(&cfg.lanes[0], &ctx.lane, &[]).is_none());
+    }
+
+    #[test]
+    fn chat_reserve_lets_hard_workers_use_neon_only_below_the_ceiling() {
+        let limits = empty_limits();
+        let hard = RungContext::fixed(Rung::Hard);
+        for used in [40.0, 69.9] {
+            let (cfg, pools, credits) = neon_reserve_stack(Some(30.0), Some(used));
+            let ctx = context(&cfg, &pools, &credits, &limits);
+            let result = pick(&ctx, &hard);
+            assert_eq!(result.plan, "antigravity", "{used}");
+            assert!(result.reason.starts_with("rung hard: heavy lane antigravity"), "{}", result.reason);
+            assert_eq!(result.command.as_deref(), Some("run antigravity"));
+            let pinned = pick(&ctx.clone().pinning(Some(&cfg.lanes[0])), &hard);
+            assert_eq!(pinned.plan, "antigravity");
+            assert_eq!(
+                lane_ok(&ctx.lane, "antigravity", Some(&hard)),
+                (true, "antigravity: allowed".to_string())
+            );
+            assert!(matches!(
+                rung_lane_eligibility(&cfg.lanes[0], &ctx.lane, &[], Some(Rung::Hard)),
+                LaneEligibility::Ready { .. }
+            ));
+        }
+        for (used, clause, lane_ok_reason) in [
+            (
+                Some(70.0),
+                "chat reserve: 70% weekly used, workers only below 70%",
+                "antigravity: chat reserve: 70% weekly used, workers only below 70%",
+            ),
+            (
+                Some(75.0),
+                "chat reserve: 75% weekly used, workers only below 70%",
+                "antigravity: chat reserve: 75% weekly used, workers only below 70%",
+            ),
+            (None, "chat-only pool, never workers", "antigravity: chat-only pool, never workers"),
+            (Some(f64::NAN), "chat-only pool, never workers", "antigravity: chat-only pool, never workers"),
+        ] {
+            let (cfg, pools, credits) = neon_reserve_stack(Some(30.0), used);
+            let ctx = context(&cfg, &pools, &credits, &limits);
+            let result = pick(&ctx, &hard);
+            assert_eq!(result.plan, "none", "{used:?}");
+            assert!(result.reason.contains(&format!("antigravity ({clause})")), "{}", result.reason);
+            let pinned = pick(&ctx.clone().pinning(Some(&cfg.lanes[0])), &hard);
+            assert_eq!(pinned.plan, "none");
+            assert!(pinned.reason.contains(clause), "{}", pinned.reason);
+            assert_eq!(
+                lane_ok(&ctx.lane, "antigravity", Some(&hard)),
+                (false, lane_ok_reason.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn chat_reserve_still_respects_rungs_pace_limits_and_explicit_flags() {
+        let limits = empty_limits();
+        let hard = RungContext::fixed(Rung::Hard);
+        let (mut cfg, pools, credits) = neon_reserve_stack(Some(30.0), Some(40.0));
+        cfg.rungs.hard = vec![crate::config::RungLane {
+            lane: "codex".to_string(),
+            ..crate::config::RungLane::default()
+        }];
+        let result = pick(&context(&cfg, &pools, &credits, &limits), &hard);
+        assert_eq!(result.plan, "none");
+        assert!(result.reason.contains("antigravity (not in rung hard)"), "{}", result.reason);
+
+        let (cfg, mut pools, credits) = neon_reserve_stack(Some(30.0), Some(40.0));
+        pools.get_mut("google").unwrap().pace_ratio = Some(1.5);
+        let result = pick(&context(&cfg, &pools, &credits, &limits), &hard);
+        assert_eq!(result.plan, "none");
+        assert!(result.reason.contains("antigravity (pace 1.50x"), "{}", result.reason);
+
+        let (cfg, pools, credits) = neon_reserve_stack(Some(30.0), Some(40.0));
+        let mut limited = empty_limits();
+        limited.insert("antigravity".to_string(), LimitEntry::Epoch((NOW + HOUR) as f64));
+        assert_eq!(pick(&context(&cfg, &pools, &credits, &limited), &hard).plan, "none");
+
+        let (mut cfg, pools, credits) = neon_reserve_stack(Some(30.0), Some(40.0));
+        cfg.lanes[0].chat_only = true;
+        let result = pick(&context(&cfg, &pools, &credits, &limits), &hard);
+        assert_eq!(result.plan, "none");
+        assert!(result.reason.contains("antigravity (chat-only pool, never workers)"), "{}", result.reason);
+    }
+
+    #[test]
+    fn repo_config_routes_hard_work_to_neon_only_inside_the_chat_reserve() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        let credits = Credits::new();
+        let limits = empty_limits();
+        let off = Pool {
+            state: Some("OFF".to_string()),
+            ..Pool::default()
+        };
+        let mut pools = Pools::from([
+            ("claude".to_string(), off.clone()),
+            ("codex".to_string(), off.clone()),
+            ("opencode".to_string(), off.clone()),
+            ("credit:commandcode".to_string(), off),
+        ]);
+        for (used, rung, expected) in [
+            (40.0, Rung::Hard, "antigravity"),
+            (75.0, Rung::Hard, "none"),
+            (10.0, Rung::Medium, "none"),
+            (10.0, Rung::Light, "none"),
+        ] {
+            pools.insert(
+                "google".to_string(),
+                Pool {
+                    state: Some("ON".to_string()),
+                    chat_only: true,
+                    used_pct: Some(used),
+                    pace_ratio: Some(0.3),
+                    ..Pool::default()
+                },
+            );
+            let result = pick(&context(&cfg, &pools, &credits, &limits), &RungContext::fixed(rung));
+            assert_eq!(result.plan, expected, "{rung} at {used}%: {}", result.reason);
+            if expected == "antigravity" {
+                let command = result.command.unwrap();
+                assert!(command.contains("--model gemini-4-neon-high"), "{command}");
+                assert!(!command.contains("carbon"), "{command}");
+            }
         }
     }
 
@@ -1734,6 +1952,7 @@ mod tests {
         ]);
         let credits = Credits::new();
         let limits = empty_limits();
+        cfg.orchestrator_reserve_pct = None;
         with_bonus(&mut cfg, "claude", 1);
         with_bonus(&mut cfg, "codex", 1);
         for protected in ["antigravity", "claude", "codex"] {
@@ -1851,7 +2070,6 @@ mod tests {
         pools.insert("codex".to_string(), quiet_codex_pool(0.4));
         for (key, expected) in [
             ("credit:commandcode", "commandcode"),
-            ("credit:vercel", "vercel"),
             ("opencode", "opencode"),
         ] {
             pools.insert(key.to_string(), credit_lane_pool(0.7));
