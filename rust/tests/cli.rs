@@ -236,7 +236,7 @@ fn plan_pick_name_dispatches_the_pick_surface() {
     assert_eq!(value["rung"], "hard");
     assert_eq!(value["rung_source"], "brief line");
     assert_eq!(value["rung_reason"], "rung hard");
-    assert_eq!(value["plan"], "codex");
+    assert_eq!(value["plan"], "claude");
     assert!(value["reason"]
         .as_str()
         .unwrap_or_default()

@@ -496,6 +496,54 @@ pub fn fable_window(body: &Value, now: f64) -> Option<Value> {
     None
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct ClaudeUsageCache {
+    at: f64,
+    backoff_until: f64,
+    body: Value,
+}
+
+fn load_claude_cache(path: &Path) -> Option<ClaudeUsageCache> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_claude_cache(path: &Path, cache: &ClaudeUsageCache) {
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = crate::collect::write_atomic(path, &bytes);
+    }
+}
+
+fn fresh_claude_body(cache: &ClaudeUsageCache, now: f64) -> Option<Value> {
+    if cache.body.is_object() && now - cache.at <= 3600.0 {
+        Some(cache.body.clone())
+    } else {
+        None
+    }
+}
+
+pub fn claude_read_from_body(body: &Value, now: f64) -> ClaudeRead {
+    let five = body.get("five_hour").cloned().unwrap_or(Value::Null);
+    let week = body.get("seven_day").cloned().unwrap_or(Value::Null);
+    ClaudeRead {
+        five_hour: window(
+            percentage(bar_field(&five, "utilization")),
+            bar_reset(&five),
+            SHORT_MINUTES,
+            now,
+        ),
+        week: window(
+            percentage(bar_field(&week, "utilization")),
+            bar_reset(&week),
+            WEEK_MINUTES,
+            now,
+        ),
+        fable: fable_window(body, now),
+        error: None,
+        email: None,
+    }
+}
+
 pub fn read_claude(env: &Env, now: f64, credentials: Option<&Path>) -> ClaudeRead {
     let path = match credentials {
         Some(path) => path.to_path_buf(),
@@ -516,28 +564,46 @@ pub fn read_claude(env: &Env, now: f64, credentials: Option<&Path>) -> ClaudeRea
         ("Authorization".to_string(), format!("Bearer {token}")),
         ("anthropic-beta".to_string(), "oauth-2025-04-20".to_string()),
     ];
-    let body = match http_get_json(&env.endpoints.claude_usage, &headers) {
-        Ok(body) => body,
-        Err(error) => return empty(Some(error)),
-    };
-    let five = body.get("five_hour").cloned().unwrap_or(Value::Null);
-    let week = body.get("seven_day").cloned().unwrap_or(Value::Null);
-    ClaudeRead {
-        five_hour: window(
-            percentage(bar_field(&five, "utilization")),
-            bar_reset(&five),
-            SHORT_MINUTES,
-            now,
-        ),
-        week: window(
-            percentage(bar_field(&week, "utilization")),
-            bar_reset(&week),
-            WEEK_MINUTES,
-            now,
-        ),
-        fable: fable_window(&body, now),
-        error: None,
-        email: None,
+    if credentials.is_some() {
+        return match http_get_json(&env.endpoints.claude_usage, &headers) {
+            Ok(body) => claude_read_from_body(&body, now),
+            Err(error) => empty(Some(error)),
+        };
+    }
+    let cache_path = env.state_file("claude-usage-cache.json");
+    let cache = load_claude_cache(&cache_path);
+    if let Some(body) = cache
+        .as_ref()
+        .filter(|cached| cached.backoff_until > now)
+        .and_then(|cached| fresh_claude_body(cached, now))
+    {
+        return claude_read_from_body(&body, now);
+    }
+    match http_get_json(&env.endpoints.claude_usage, &headers) {
+        Ok(body) => {
+            let updated = ClaudeUsageCache {
+                at: now,
+                backoff_until: 0.0,
+                body: body.clone(),
+            };
+            save_claude_cache(&cache_path, &updated);
+            claude_read_from_body(&body, now)
+        }
+        Err(error) => {
+            if error.contains("429") {
+                let previous = cache.unwrap_or_default();
+                let backoff = ClaudeUsageCache {
+                    at: previous.at,
+                    backoff_until: now + 1800.0,
+                    body: previous.body,
+                };
+                save_claude_cache(&cache_path, &backoff);
+                if let Some(body) = fresh_claude_body(&backoff, now) {
+                    return claude_read_from_body(&body, now);
+                }
+            }
+            empty(Some(error))
+        }
     }
 }
 
@@ -1879,4 +1945,200 @@ pub fn history_rows(env: &Env, now: f64) -> Vec<Value> {
         let _ = crate::collect::write_atomic(&cache_path, &bytes);
     }
     cache.rows
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    struct Stub {
+        url: String,
+        hits: Arc<Mutex<usize>>,
+    }
+
+    impl Stub {
+        fn start(status: u16, body: &str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+            let addr = listener.local_addr().expect("stub address");
+            let hits = Arc::new(Mutex::new(0usize));
+            let counter = Arc::clone(&hits);
+            let payload = body.to_string();
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let Ok(clone) = stream.try_clone() else {
+                        continue;
+                    };
+                    let mut reader = BufReader::new(clone);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut length = 0usize;
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let line = header.trim_end();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if length > 0 {
+                        let mut body_bytes = vec![0u8; length];
+                        let _ = reader.read_exact(&mut body_bytes);
+                    }
+                    *counter.lock().expect("hits lock") += 1;
+                    let response = format!(
+                        "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            Stub {
+                url: format!("http://{addr}/api/oauth/usage"),
+                hits,
+            }
+        }
+
+        fn hits(&self) -> usize {
+            *self.hits.lock().expect("hits lock")
+        }
+    }
+
+    fn fixture(name: &str) -> (Env, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "token-ladder-usage-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".claude")).expect("create claude dir");
+        std::fs::write(
+            root.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"token"}}"#,
+        )
+        .expect("write credentials");
+        let env = Env::under(root.clone());
+        (env, root)
+    }
+
+    fn usage_body(now: f64, five: f64, week: f64) -> String {
+        json!({
+            "five_hour": {"utilization": five, "resets_at": iso_utc(now + 3.0 * 3600.0)},
+            "seven_day": {"utilization": week, "resets_at": iso_utc(now + 4.0 * 86400.0)},
+            "limits": [],
+            "weekly_scoped_shares": []
+        })
+        .to_string()
+    }
+
+    fn read_cache(env: &Env) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(env.state_file("claude-usage-cache.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn claude_200_writes_usage_cache_and_returns_reading() {
+        let (mut env, root) = fixture("cache-200");
+        let now = 1_800_000_000.0;
+        let server = Stub::start(200, &usage_body(now, 42.0, 63.0));
+        env.endpoints.claude_usage = server.url.clone();
+        let read = read_claude(&env, now, None);
+        assert_eq!(read.error, None);
+        assert_eq!(read.five_hour.used, Some(42.0));
+        assert_eq!(read.week.used, Some(63.0));
+        assert_eq!(server.hits(), 1);
+        let cache = read_cache(&env);
+        assert_eq!(cache["at"], json!(now));
+        assert_eq!(cache["backoff_until"], json!(0.0));
+        assert_eq!(cache["body"]["five_hour"]["utilization"], json!(42.0));
+        assert_eq!(cache["body"]["seven_day"]["utilization"], json!(63.0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn claude_429_keeps_fresh_cached_reading_and_sets_backoff() {
+        let (mut env, root) = fixture("cache-429");
+        let now = 1_800_000_000.0;
+        let ok = Stub::start(200, &usage_body(now, 42.0, 63.0));
+        env.endpoints.claude_usage = ok.url;
+        let first = read_claude(&env, now, None);
+        assert_eq!(first.error, None);
+        assert_eq!(first.week.used, Some(63.0));
+        let limited = Stub::start(429, "{}");
+        env.endpoints.claude_usage = limited.url;
+        let later = now + 60.0;
+        let second = read_claude(&env, later, None);
+        assert_eq!(second.error, None);
+        assert_eq!(second.five_hour.used, Some(42.0));
+        assert_eq!(second.week.used, Some(63.0));
+        assert_eq!(limited.hits(), 1);
+        let cache = read_cache(&env);
+        assert_eq!(cache["at"], json!(now));
+        assert_eq!(cache["backoff_until"], json!(later + 1800.0));
+        assert_eq!(cache["body"]["seven_day"]["utilization"], json!(63.0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn claude_backoff_serves_cache_without_http_call() {
+        let (mut env, root) = fixture("cache-backoff");
+        let now = 1_800_000_000.0;
+        let ok = Stub::start(200, &usage_body(now, 42.0, 63.0));
+        env.endpoints.claude_usage = ok.url;
+        let first = read_claude(&env, now, None);
+        assert_eq!(first.week.used, Some(63.0));
+        let limited = Stub::start(429, "{}");
+        env.endpoints.claude_usage = limited.url;
+        let second = read_claude(&env, now + 60.0, None);
+        assert_eq!(second.week.used, Some(63.0));
+        assert_eq!(limited.hits(), 1);
+        let unused = Stub::start(200, &usage_body(now + 120.0, 1.0, 2.0));
+        env.endpoints.claude_usage = unused.url;
+        let third = read_claude(&env, now + 120.0, None);
+        assert_eq!(third.error, None);
+        assert_eq!(third.five_hour.used, Some(42.0));
+        assert_eq!(third.week.used, Some(63.0));
+        assert_eq!(unused.hits(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn claude_429_with_stale_cache_returns_error() {
+        let (mut env, root) = fixture("cache-stale");
+        let now = 1_800_000_000.0;
+        let stale_at = now - 4000.0;
+        let stale_body: Value = serde_json::from_str(&usage_body(stale_at, 42.0, 63.0)).unwrap();
+        let cache = json!({"at": stale_at, "backoff_until": 0.0, "body": stale_body});
+        std::fs::create_dir_all(&env.state).unwrap();
+        std::fs::write(
+            env.state_file("claude-usage-cache.json"),
+            cache.to_string(),
+        )
+        .unwrap();
+        let limited = Stub::start(429, "{}");
+        env.endpoints.claude_usage = limited.url;
+        let read = read_claude(&env, now, None);
+        assert_eq!(read.error.as_deref(), Some("status 429"));
+        assert_eq!(read.week.used, None);
+        assert_eq!(limited.hits(), 1);
+        let saved = read_cache(&env);
+        assert_eq!(saved["at"], json!(stale_at));
+        assert_eq!(saved["backoff_until"], json!(now + 1800.0));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

@@ -1986,12 +1986,10 @@ mod tests {
         ]);
         assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "opencode");
         pools.get_mut("opencode").unwrap().state = Some("OFF".to_string());
-        for (lane, model) in [("claude", "claude-haiku-5-5"), ("codex", "gpt-6-luna")] {
-            let result = pick(&context(&cfg, &pools, &credits, &limits), &rung);
-            assert_eq!(result.plan, lane);
-            assert!(result.command.unwrap().contains(model));
-            pools.get_mut(lane).unwrap().state = Some("OFF".to_string());
-        }
+        let result = pick(&context(&cfg, &pools, &credits, &limits), &rung);
+        assert_eq!(result.plan, "claude");
+        assert!(result.command.unwrap().contains("claude-haiku-5-5"));
+        pools.get_mut("claude").unwrap().state = Some("OFF".to_string());
         assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "none");
         cfg.orchestrator_lane = Some("claude".to_string());
         pools.get_mut("claude").unwrap().state = Some("ON".to_string());
@@ -2021,10 +2019,10 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         let credits = Credits::new();
         let limits = empty_limits();
-        for (claude_pace, codex_pace, expected) in [(0.3, 0.6, "claude"), (0.6, 0.3, "codex")] {
+        for (claude_pace, neon_pace, expected) in [(0.3, 0.6, "claude"), (0.6, 0.3, "antigravity")] {
             let pools = Pools::from([
                 ("claude".to_string(), quiet_codex_pool(claude_pace)),
-                ("codex".to_string(), quiet_codex_pool(codex_pace)),
+                ("google".to_string(), quiet_codex_pool(neon_pace)),
             ]);
             let ctx = context(&cfg, &pools, &credits, &limits);
             let result = pick(&ctx, &RungContext::fixed(Rung::Hard));
@@ -2037,7 +2035,7 @@ mod tests {
             let (flags, author) = if expected == "claude" {
                 ("--model claude-opus-5-5 --effort high", "anthropic/claude-opus-5-5")
             } else {
-                ("--model=gpt-6.1-sol --effort=high", "openai/gpt-6.1-sol")
+                ("--model gemini-4-neon-high", "google/gemini-4-neon-high")
             };
             assert!(command.contains(flags), "{command}");
             assert_eq!(crate::runner::author_model(&command).as_deref(), Some(author));
@@ -2067,7 +2065,7 @@ mod tests {
             );
         }
         pools.insert("claude".to_string(), quiet_codex_pool(0.2));
-        pools.insert("codex".to_string(), quiet_codex_pool(0.4));
+        pools.insert("codex".to_string(), quiet_codex_pool(0.1));
         for (key, expected) in [
             ("credit:commandcode", "commandcode"),
             ("opencode", "opencode"),
@@ -2079,14 +2077,12 @@ mod tests {
             assert!(result.command.unwrap().contains("--thinking medium"));
             pools.get_mut(key).unwrap().state = Some("OFF".to_string());
         }
-        for (claude_pace, codex_pace, expected) in [
-            (0.3, 0.6, "claude"),
-            (0.6, 0.3, "codex"),
-            (HEAVY_FALLBACK_PACE, HEAVY_FALLBACK_PACE, "none"),
-            (0.9, 0.9, "none"),
+        for (claude_pace, expected) in [
+            (0.3, "claude"),
+            (HEAVY_FALLBACK_PACE, "none"),
+            (0.9, "none"),
         ] {
             pools.insert("claude".to_string(), quiet_codex_pool(claude_pace));
-            pools.insert("codex".to_string(), quiet_codex_pool(codex_pace));
             let ctx = context(&cfg, &pools, &credits, &limits);
             let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
             assert_eq!(result.plan, expected);
@@ -2100,13 +2096,8 @@ mod tests {
                     Rung::Medium
                 ));
                 let command = result.command.unwrap();
-                let (flags, author) = if expected == "claude" {
-                    ("--model claude-sonnet-5-5 --effort medium", "anthropic/claude-sonnet-5-5")
-                } else {
-                    ("--model=gpt-6.1-sol --effort=medium", "openai/gpt-6.1-sol")
-                };
-                assert!(command.contains(flags), "{command}");
-                assert_eq!(crate::runner::author_model(&command).as_deref(), Some(author));
+                assert!(command.contains("--model claude-sonnet-5-5 --effort medium"), "{command}");
+                assert_eq!(crate::runner::author_model(&command).as_deref(), Some("anthropic/claude-sonnet-5-5"));
             }
         }
     }
