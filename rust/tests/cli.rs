@@ -384,6 +384,47 @@ fn claude_helper_and_loop_interval_answer_from_state() {
 }
 
 #[test]
+fn pinned_claude_runs_when_usage_state_is_unknown_and_refuses_off() {
+    let home = scratch("pinned-claude-unknown");
+    let brief = home.join("brief.txt");
+    std::fs::write(&brief, "Fix bug.\n").ok();
+    let brief_arg = brief.to_str().unwrap_or("brief.txt");
+    write_state(
+        &home,
+        r#"{"ts": 1795785009.0, "pools": {"claude": {"state": "unknown", "used_up": false}}}"#,
+        "{}",
+        "{}",
+    );
+    let (code, out, err) = run_as(
+        &home,
+        "plan-pick",
+        &["--json", "--lane", "claude", "--brief", brief_arg],
+    );
+    assert_eq!(code, 0, "{err}");
+    let body: Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(body["plan"], "claude", "{out}");
+    write_state(
+        &home,
+        r#"{"ts": 1795785009.0, "pools": {"claude": {"state": "OFF", "used_up": true}}}"#,
+        "{}",
+        "{}",
+    );
+    let (code, out, err) = run_as(
+        &home,
+        "plan-pick",
+        &["--json", "--lane", "claude", "--brief", brief_arg],
+    );
+    assert_eq!(code, 0, "{err}");
+    let body: Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(body["plan"], "none", "{out}");
+    assert!(
+        body["reason"].as_str().unwrap_or("").contains("pool OFF"),
+        "{out}"
+    );
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
 fn plans_lists_every_plan_from_the_repo_config() {
     let home = scratch("plans");
     let (code, out, _) = run_as(&home, "plan-pick", &["--plans"]);
