@@ -2080,7 +2080,7 @@ mod tests {
         assert_eq!(first.error, None);
         assert_eq!(first.week.used, Some(63.0));
         let limited = Stub::start(429, "{}");
-        env.endpoints.claude_usage = limited.url;
+        env.endpoints.claude_usage = limited.url.clone();
         let later = now + 60.0;
         let second = read_claude(&env, later, None);
         assert_eq!(second.error, None);
@@ -2103,12 +2103,12 @@ mod tests {
         let first = read_claude(&env, now, None);
         assert_eq!(first.week.used, Some(63.0));
         let limited = Stub::start(429, "{}");
-        env.endpoints.claude_usage = limited.url;
+        env.endpoints.claude_usage = limited.url.clone();
         let second = read_claude(&env, now + 60.0, None);
         assert_eq!(second.week.used, Some(63.0));
         assert_eq!(limited.hits(), 1);
         let unused = Stub::start(200, &usage_body(now + 120.0, 1.0, 2.0));
-        env.endpoints.claude_usage = unused.url;
+        env.endpoints.claude_usage = unused.url.clone();
         let third = read_claude(&env, now + 120.0, None);
         assert_eq!(third.error, None);
         assert_eq!(third.five_hour.used, Some(42.0));
@@ -2131,7 +2131,7 @@ mod tests {
         )
         .unwrap();
         let limited = Stub::start(429, "{}");
-        env.endpoints.claude_usage = limited.url;
+        env.endpoints.claude_usage = limited.url.clone();
         let read = read_claude(&env, now, None);
         assert_eq!(read.error.as_deref(), Some("status 429"));
         assert_eq!(read.week.used, None);
