@@ -95,10 +95,10 @@ The values are `light`, `medium`, and `hard`. No line means `medium`. Invalid or
 
 `config.json` `rungs` lists allowed lanes in order. Each entry can override `model` and `effort`.
 
-- Light uses the DeepSeek V4.1 Flash workhorses, OpenCode Go Plus (`opencode`) then CommandCode GOAT (`commandcode`), first with `low` thinking. When those pools are unavailable, it falls back to Claude Haiku 5.5 (`claude-haiku-5-5`), Codex Luna (`gpt-6-luna`), or Gemini 3.8 Flash (`gemini-3.8-flash`) at low effort, excluding the protected subscription.
-- Medium tries the same two workhorses with `medium` thinking first, then Codex `gpt-6.1-sol`, Claude `claude-sonnet-5-5`, or Antigravity `gemini-4-neon-medium` at medium effort below 0.80x pace, lowest pace first.
-- Hard allows Codex `gpt-6.1-sol`, Claude `claude-opus-5-5`, and Antigravity `gemini-4-neon-high` at high effort, lowest pace first.
-- The retired Vercel Token Pass (`vercel`, `vercel-zai`), OpenRouter and Cursor lanes stay defined under `lanes` but appear on no rung, so automatic picks never reach them.
+- Light uses the DeepSeek V4.1 Flash workhorses, OpenCode Go Plus (`opencode`) then CommandCode GOAT (`commandcode`), first with `low` thinking. When those pools are unavailable, it falls back to Claude Haiku 5.5 (`claude-haiku-5-5`) or Gemini 3.8 Flash (`gemini-3.8-flash`) at low effort, excluding the protected subscription.
+- Medium tries the same two workhorses with `medium` thinking first, then Claude `claude-sonnet-5-5` or Antigravity `gemini-4-neon-medium` at medium effort below 0.80x pace, lowest pace first.
+- Hard allows Claude `claude-opus-5-5` and Antigravity `gemini-4-neon-high` at high effort, lowest pace first.
+- The retired Vercel Token Pass (`vercel`, `vercel-zai`), OpenRouter and Cursor lanes stay defined under `lanes` but appear on no rung, so automatic picks never reach them. Codex stays defined under `lanes` and `plans` for explicit `--lane codex` pins and display only.
 
 Pool limits, credit floors, manual skips, and pace apply within each rung. No capacity in light or medium climbs to the next rung. A climbed rung with no free lane falls back to the highest lower rung that has one and says so in one line (`rung hard has no free lane; running at medium`), and the climb stays recorded, so the next run tries the higher rung first. `--run` exits 75 only when no rung has a free lane, meaning wait. Rung picks never use the legacy least-ahead-of-pace fallback or bypass pace through a burn override.
 

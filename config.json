@@ -227,11 +227,6 @@
         "effort": "low"
       },
       {
-        "lane": "codex",
-        "model": "gpt-6-luna",
-        "effort": "low"
-      },
-      {
         "lane": "antigravity",
         "model": "gemini-3.8-flash",
         "effort": "low"
@@ -245,11 +240,6 @@
         "lane": "commandcode"
       },
       {
-        "lane": "codex",
-        "model": "gpt-6.1-sol",
-        "effort": "medium"
-      },
-      {
         "lane": "claude",
         "model": "claude-sonnet-5-5",
         "effort": "medium"
@@ -260,11 +250,6 @@
       }
     ],
     "hard": [
-      {
-        "lane": "codex",
-        "model": "gpt-6.1-sol",
-        "effort": "high"
-      },
       {
         "lane": "claude",
         "model": "claude-opus-5-5",

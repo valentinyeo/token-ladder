@@ -1317,8 +1317,12 @@ mod tests {
     fn repo_config_carries_rungs_and_plans() {
         let config = repo_config();
         assert!(config.rungs.configured());
-        assert_eq!(config.rungs.lanes(Rung::Hard)[0].lane, "codex");
-        assert!(config.rungs.lanes(Rung::Medium).len() >= 5);
+        assert_eq!(config.rungs.lanes(Rung::Hard)[0].lane, "claude");
+        assert!(config.rungs.lanes(Rung::Medium).len() >= 4);
+        for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
+            let names: Vec<&str> = config.rungs.lanes(rung).iter().map(|item| item.lane.as_str()).collect();
+            assert!(!names.contains(&"codex"), "{rung} still lists codex");
+        }
         for rung in [Rung::Light, Rung::Medium] {
             let names: Vec<&str> = config.rungs.lanes(rung).iter().map(|item| item.lane.as_str()).collect();
             assert_eq!(&names[..2], ["opencode", "commandcode"], "{rung}");
