@@ -372,7 +372,7 @@ fn pinned_lane_eligibility(
                 note: "credit unknown".to_string(),
             });
         }
-        if pool.is_off() || pool.state_label() != "ON" {
+        if pool.is_off() {
             return LaneEligibility::skipped(SkipReason::PoolOff {
                 note: pool.off_note(),
             });
@@ -1639,7 +1639,7 @@ mod tests {
             "off",
             "limited",
             "excluded",
-            "unknown",
+            "used-up",
             "missing",
             "chat-only",
         ] {
@@ -1654,8 +1654,8 @@ mod tests {
                     limits.insert("codex".to_string(), LimitEntry::Epoch((NOW + HOUR) as f64));
                 }
                 "excluded" => excluded.push("codex".to_string()),
-                "unknown" => {
-                    pools.get_mut("codex").unwrap().state = Some("unknown".to_string());
+                "used-up" => {
+                    pools.get_mut("codex").unwrap().used_up = true;
                 }
                 "missing" => {
                     pools.remove("codex");
@@ -2117,12 +2117,13 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         let credits = Credits::new();
         let limits = empty_limits();
-        for state in ["ON", "OFF"] {
+        for state in ["ON", "WARN", "unknown"] {
             let pools = Pools::from([(
                 "claude".to_string(),
                 Pool {
                     state: Some(state.to_string()),
                     pace_ratio: Some(0.3),
+                    used_pct: Some(40.0),
                     ..Pool::default()
                 },
             )]);
@@ -2131,25 +2132,70 @@ mod tests {
                 assert_eq!(pinned.role(), Role::Heavy);
                 assert_eq!(pinned.command, cfg.lane("claude").unwrap().command);
                 let ctx = context(&cfg, &pools, &credits, &limits).pinning(Some(&pinned));
-                assert_eq!(lane_ok(&ctx.lane, name, None).0, state == "ON");
+                assert!(lane_ok(&ctx.lane, name, None).0, "{state}: {name}");
                 for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
                     let result = pick(&ctx, &RungContext::fixed(rung));
-                    assert_eq!(result.plan, if state == "ON" { "claude" } else { "none" });
-                    if state == "OFF" {
-                        assert!(result.command.is_none());
-                        assert!(result.reason.contains("pool OFF"));
-                    } else {
-                        let command = result.command.unwrap();
-                        let flags = match rung {
-                            Rung::Medium => "--model claude-sonnet-5-5 --effort medium",
-                            Rung::Light => "--model claude-haiku-5-5 --effort low",
-                            Rung::Hard => "--model claude-opus-5-5 --effort high",
-                        };
-                        assert!(command.contains(flags), "{command}");
-                    }
+                    assert_eq!(result.plan, "claude", "{state}: {name}: {}", result.reason);
+                    let command = result.command.unwrap();
+                    let flags = match rung {
+                        Rung::Medium => "--model claude-sonnet-5-5 --effort medium",
+                        Rung::Light => "--model claude-haiku-5-5 --effort low",
+                        Rung::Hard => "--model claude-opus-5-5 --effort high",
+                    };
+                    assert!(command.contains(flags), "{command}");
                 }
             }
         }
+        for (state, used_up, used_pct) in [
+            ("OFF", false, Some(40.0)),
+            ("ON", true, Some(40.0)),
+            ("ON", false, Some(100.0)),
+        ] {
+            let pools = Pools::from([(
+                "claude".to_string(),
+                Pool {
+                    state: Some(state.to_string()),
+                    pace_ratio: Some(0.3),
+                    used_pct,
+                    used_up,
+                    ..Pool::default()
+                },
+            )]);
+            for name in ["claude", "anthropic"] {
+                let pinned = resolve_spec(&cfg, name).unwrap();
+                let ctx = context(&cfg, &pools, &credits, &limits).pinning(Some(&pinned));
+                assert!(!lane_ok(&ctx.lane, name, None).0, "{state}: {name}");
+                let result = pick(&ctx, &RungContext::fixed(Rung::Medium));
+                assert_eq!(result.plan, "none", "{state}: {name}: {}", result.reason);
+                assert!(result.command.is_none());
+                assert!(result.reason.contains("pool OFF"), "{state}: {name}: {}", result.reason);
+            }
+        }
+    }
+
+    #[test]
+    fn repo_opencode_lane_injects_its_key_and_survives_hooks_and_rung_overrides() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        let cfg = Config::load(&path).unwrap();
+        let opencode = cfg.lane("opencode").unwrap();
+        let prefix = "OPENCODE_API_KEY=\"${OPENCODE_API_KEY:-$(~/.local/bin/yeo-key 'OpenCode Go API Key' OPENCODE_API_KEY)}\" ~/.npm-global/bin/pi ";
+        assert!(opencode.command.starts_with(prefix), "{}", opencode.command);
+        assert!(crate::hooks::bash_refusal(&opencode.command, &crate::hooks::Env::new()).is_none());
+        let medium = crate::config::RungLane {
+            lane: "opencode".to_string(),
+            ..crate::config::RungLane::default()
+        };
+        assert_eq!(apply_rung_overrides(&opencode.command, Some(&medium)), opencode.command);
+        let light = crate::config::RungLane {
+            lane: "opencode".to_string(),
+            effort: Some("low".to_string()),
+            ..crate::config::RungLane::default()
+        };
+        let overridden = apply_rung_overrides(&opencode.command, Some(&light));
+        assert!(overridden.starts_with(prefix), "{overridden}");
+        assert!(overridden.contains("--thinking low"), "{overridden}");
+        assert!(overridden.contains("--model deepseek-v4.1-flash"), "{overridden}");
+        assert!(overridden.ends_with("</dev/null"), "{overridden}");
     }
 
     #[test]

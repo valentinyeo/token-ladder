@@ -28,7 +28,7 @@
       "lane": "opencode",
       "vendor": "deepseek",
       "pool": "opencode",
-      "command": "~/.npm-global/bin/pi -p --mode json --thinking medium --provider opencode-go --model deepseek-v4.1-flash \"$(cat brief.txt)\" </dev/null"
+      "command": "OPENCODE_API_KEY=\"${OPENCODE_API_KEY:-$(~/.local/bin/yeo-key 'OpenCode Go API Key' OPENCODE_API_KEY)}\" ~/.npm-global/bin/pi -p --mode json --thinking medium --provider opencode-go --model deepseek-v4.1-flash \"$(cat brief.txt)\" </dev/null"
     },
     {
       "lane": "antigravity",
