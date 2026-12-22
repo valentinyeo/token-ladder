@@ -28,6 +28,7 @@ Preconditions:
 
 - **JSON pick.** Run `"$B" --plan-pick --pools "$HOME/pools.json" --json`. Exit `0`. stdout parses as JSON with keys `plan`, `command`, `reason`, `rung`, `rung_source`, `rung_reason`, and `"plan":"opencode"` while only codex carries pool state.
 - **Plans table.** Run `"$B" --plan-pick --plans`. Exit `0`. stdout has one line per plan, such as `Claude (anthropic): ... Extra cost: none.`
+- **Hard rung Opus 5.6.** With `{"claude":{"state":"ON","used_pct":10.0,"pace_ratio":0.2}}` in `$HOME/pools.json`, run `"$B" --plan-pick --config config.json --pools "$HOME/pools.json" --lane claude --rung hard`. Exit `0`, stdout selects `--model claude-opus-5-6 --effort high`.
 - **Plans JSON.** Run `"$B" --plan-pick --plans --json`. Exit `0`. stdout is an object with `config_path` and `plans`, one entry per config plan carrying `name`, `vendor`, `pool`, `chat_only` and `extra_cost`.
 - **Antigravity worker refusal.** Write `{"google":{"state":"ON","used_pct":0,"pace_ratio":0}}` to `$HOME/pools.json` and run `"$B" --plan-pick --pools "$HOME/pools.json" --lane-ok antigravity`. Exit `3`, stdout `antigravity: chat-only pool, never workers`, even without `chat_only` in the pool input.
 - **Antigravity hook refusal.** Pipe `{"tool_input":{"command":"timeout 60 agy --print code"}}` into `"$B" hook-bash`. Exit `0`, stdout denies the command with `Antigravity is orchestrator-only (chat-only)`. Repeat with `agy -p /usage --print-timeout 45s`; stdout is empty.
