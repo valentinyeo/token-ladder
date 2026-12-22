@@ -66,6 +66,8 @@ impl Sandbox {
             .env_remove("MULTIBOT_SESSION_ID")
             .env_remove("MULTIBOT_BIN")
             .env_remove("PLAN_PICK_WORKER")
+            .env_remove("PLAN_PICK_TIMEOUT_SECONDS")
+            .env_remove("PLAN_PICK_DEADLINE_UTC")
             .env("PLAN_PICK_NO_SYSTEMD_RUN", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -210,6 +212,30 @@ fn run_delivers_worker_rules_at_the_start_of_the_brief() {
         assert_eq!(brief.matches("poteto-mode/worker.md").count(), 1);
         assert!(out.contains(&brief), "{out}");
     }
+}
+
+#[test]
+fn run_surfaces_time_budget_and_deadline_to_the_lane() {
+    let sandbox = Sandbox::new("time-budget").with_config(config(vec![lane(
+        "stub-a",
+        "printf '%s\\n' \"$PLAN_PICK_TIMEOUT_SECONDS\" \"$PLAN_PICK_DEADLINE_UTC\" > budget-env.txt; \
+         cat brief.txt > seen-brief.txt; \
+         echo https://github.com/valentinyeo/token-ladder/pull/7",
+    )]));
+    let output = sandbox.command(&["pick", "--run"])
+        .env("PLAN_PICK_TIMEOUT_SECONDS", "1200")
+        .env("PLAN_PICK_DEADLINE_UTC", "2026-11-24T12:00:00Z")
+        .output()
+        .expect("binary runs");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        sandbox.worktree_text("budget-env.txt"),
+        "1200\n2026-11-24T12:00:00Z\n"
+    );
+    let brief = sandbox.worktree_text("seen-brief.txt");
+    let line = "Time budget: 20m (1200s, hard timeout at 2026-11-24T12:00:00Z). Pace your work and commit/verify before the deadline.";
+    assert!(brief.contains(line), "{brief}");
+    assert_eq!(brief.matches("Time budget:").count(), 1, "{brief}");
 }
 
 #[test]

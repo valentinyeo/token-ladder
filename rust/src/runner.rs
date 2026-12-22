@@ -16,6 +16,9 @@ pub const FAILED_EXIT: u8 = 1;
 pub const USAGE_EXIT: u8 = 2;
 pub const DEFAULT_BRIEF: &str = "brief.txt";
 pub const AUTHOR_BRIEF_LINE: &str = "Your PR body must contain exactly: Author model: {}";
+pub const TIME_BUDGET_PREFIX: &str = "Time budget:";
+pub const TIMEOUT_SECONDS_ENV: &str = "PLAN_PICK_TIMEOUT_SECONDS";
+pub const DEADLINE_UTC_ENV: &str = "PLAN_PICK_DEADLINE_UTC";
 pub const WORKER_MARKER: &str = "PLAN_PICK_WORKER";
 pub const AUTHOR_MARKER: &str = "PLAN_PICK_AUTHOR_MODEL";
 pub const CALLER_MARKER: &str = "MULTIBOT_SESSION";
@@ -162,6 +165,7 @@ pub fn run(request: &RunRequest<'_>) -> Result<u8, RunnerError> {
     if let Some(home) = std::env::var_os("HOME") {
         prepend_worker_rules(&request.brief, Path::new(&home))?;
     }
+    append_time_budget(&request.brief)?;
     let brief_text = std::fs::read_to_string(&request.brief).unwrap_or_default();
     let job = job_key(&brief_text);
     let attempts = read_attempts(&request.paths.rung_attempts())?;
@@ -784,6 +788,74 @@ fn prepend_worker_rules(brief: &Path, home: &Path) -> Result<(), RunnerError> {
             .map_err(|source| RunnerError::Write { path: brief.display().to_string(), source })?;
     }
     Ok(())
+}
+
+fn parse_timeout_seconds(value: Option<&str>) -> Option<u64> {
+    let seconds = value?.trim().parse::<u64>().ok()?;
+    (seconds > 0).then_some(seconds)
+}
+
+fn duration_label(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let remainder = seconds % 60;
+    match (minutes, remainder) {
+        (0, _) => format!("{remainder}s"),
+        (minutes, 0) => format!("{minutes}m"),
+        (minutes, remainder) => format!("{minutes}m{remainder}s"),
+    }
+}
+
+fn time_budget_line(seconds: u64, deadline: &str) -> String {
+    let deadline = deadline.trim();
+    let deadline_clause = if deadline.is_empty() {
+        String::new()
+    } else {
+        format!(", hard timeout at {deadline}")
+    };
+    format!(
+        "{TIME_BUDGET_PREFIX} {} ({seconds}s{deadline_clause}). Pace your work and commit/verify before the deadline.",
+        duration_label(seconds)
+    )
+}
+
+fn ensure_time_budget(
+    brief: &Path,
+    raw_seconds: Option<&str>,
+    deadline: &str,
+) -> Result<(), RunnerError> {
+    let Some(seconds) = parse_timeout_seconds(raw_seconds) else {
+        return Ok(());
+    };
+    let text = match std::fs::read_to_string(brief) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(RunnerError::Read {
+                path: brief.display().to_string(),
+                source,
+            })
+        }
+    };
+    if text.lines().any(|line| line.starts_with(TIME_BUDGET_PREFIX)) {
+        return Ok(());
+    }
+    let line = time_budget_line(seconds, deadline);
+    let mut body = text;
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(&line);
+    body.push('\n');
+    std::fs::write(brief, body).map_err(|source| RunnerError::Write {
+        path: brief.display().to_string(),
+        source,
+    })
+}
+
+fn append_time_budget(brief: &Path) -> Result<(), RunnerError> {
+    let seconds = std::env::var(TIMEOUT_SECONDS_ENV).ok();
+    let deadline = std::env::var(DEADLINE_UTC_ENV).unwrap_or_default();
+    ensure_time_budget(brief, seconds.as_deref(), &deadline)
 }
 
 pub fn lane_brief(command: &str, brief: &Path, value: Option<&str>) -> (String, Option<PathBuf>) {
@@ -1430,10 +1502,77 @@ mod tests {
     fn configured_claude_command_reports_the_anthropic_author_model() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
         let cfg = Config::load(&path).unwrap();
+        let claude = cfg.lane("claude").unwrap();
+        let command = &claude.command;
+        assert!(command.contains("claude-opus-5-6"), "{command}");
         assert_eq!(
-            author_model(&cfg.lane("claude").unwrap().command).as_deref(),
-            Some("anthropic/claude-opus-5-5")
+            author_model(command).as_deref(),
+            Some("anthropic/claude-opus-5-6")
         );
+        let plan = cfg.plans.iter().find(|plan| plan.name.as_str() == "Claude").unwrap();
+        assert!(plan
+            .included_models
+            .iter()
+            .any(|model| model.as_str() == "Claude Opus 5.6"));
+    }
+
+    #[test]
+    fn time_budget_line_formats_minutes_seconds_and_optional_deadline() {
+        assert_eq!(
+            time_budget_line(1200, "2026-11-24T12:00:00Z"),
+            "Time budget: 20m (1200s, hard timeout at 2026-11-24T12:00:00Z). Pace your work and commit/verify before the deadline."
+        );
+        assert_eq!(
+            time_budget_line(60, ""),
+            "Time budget: 1m (60s). Pace your work and commit/verify before the deadline."
+        );
+        assert_eq!(
+            time_budget_line(90, " 2026-11-24T12:00:00Z "),
+            "Time budget: 1m30s (90s, hard timeout at 2026-11-24T12:00:00Z). Pace your work and commit/verify before the deadline."
+        );
+        assert_eq!(
+            time_budget_line(42, ""),
+            "Time budget: 42s (42s). Pace your work and commit/verify before the deadline."
+        );
+    }
+
+    #[test]
+    fn ensure_time_budget_appends_once_and_ignores_missing_or_invalid_seconds() {
+        let dir = std::env::temp_dir().join(format!("token-ladder-time-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let brief = dir.join("brief.txt");
+        std::fs::write(&brief, "Ticket: VSTA-484\n").unwrap();
+        ensure_time_budget(&brief, Some("1200"), "2026-11-24T12:00:00Z").unwrap();
+        let expected = "Ticket: VSTA-484\nTime budget: 20m (1200s, hard timeout at 2026-11-24T12:00:00Z). Pace your work and commit/verify before the deadline.\n";
+        assert_eq!(std::fs::read_to_string(&brief).unwrap(), expected);
+        ensure_time_budget(&brief, Some("1200"), "2026-11-24T12:00:00Z").unwrap();
+        let second = std::fs::read_to_string(&brief).unwrap();
+        assert_eq!(second, expected);
+        assert_eq!(second.matches(TIME_BUDGET_PREFIX).count(), 1);
+        let no_newline = dir.join("no-newline.txt");
+        std::fs::write(&no_newline, "Ticket: VSTA-484").unwrap();
+        ensure_time_budget(&no_newline, Some("42"), "").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&no_newline).unwrap(),
+            "Ticket: VSTA-484\nTime budget: 42s (42s). Pace your work and commit/verify before the deadline.\n"
+        );
+        let untouched = dir.join("untouched.txt");
+        for raw in [None, Some(""), Some("0"), Some("abc"), Some("-5")] {
+            std::fs::write(&untouched, "Ticket: VSTA-484\n").unwrap();
+            ensure_time_budget(&untouched, raw, "2026-11-24T12:00:00Z").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&untouched).unwrap(),
+                "Ticket: VSTA-484\n"
+            );
+        }
+        let missing = dir.join("missing.txt");
+        ensure_time_budget(&missing, Some("1200"), "").unwrap();
+        assert!(!missing.exists());
+        for name in [TIMEOUT_SECONDS_ENV, DEADLINE_UTC_ENV] {
+            assert!(!REMOVED_NAMES.contains(&name));
+            assert!(!REMOVED_PREFIXES.iter().any(|prefix| name.starts_with(prefix)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

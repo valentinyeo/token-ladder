@@ -802,6 +802,9 @@ multibot=$3
 session=$4
 label=$5
 shift 5
+export PLAN_PICK_TIMEOUT_SECONDS="$seconds"
+PLAN_PICK_DEADLINE_UTC="$(date -u -d "+${seconds} seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+export PLAN_PICK_DEADLINE_UTC
 timeout "$seconds" "$@" >"$log" 2>&1
 rc=$?
 if [ -n "$session" ] && [ -x "$multibot" ]; then
@@ -1280,6 +1283,8 @@ mod tests {
         let shell = argv[argv.iter().position(|arg| *arg == "-c").unwrap() + 1];
         assert!(shell.contains("env -u MULTIBOT_SESSION_ID"));
         assert!(shell.contains("unset SHIP_SESSION_NAME"));
+        assert!(shell.contains("export PLAN_PICK_TIMEOUT_SECONDS=\"$seconds\""));
+        assert!(shell.contains("export PLAN_PICK_DEADLINE_UTC"));
         let start = argv.iter().position(|arg| *arg == "--plan-pick").unwrap();
         let inner = PlanPickCli::try_parse_from(std::iter::once("plan-pick").chain(argv[start + 1..].iter().copied())).unwrap().args;
         assert!(inner.run);
@@ -1351,6 +1356,37 @@ mod tests {
             assert_eq!(ping, format!("sessions\nsend\nparent '$(touch pwned)\n[worker-done] {ticket} finished (exit={code}). Log: {}\n", launch.log.display()));
             assert!(!root.join("pwned").exists());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn detached_shell_exports_timeout_seconds_and_utc_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("plan-pick-detached-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let worker = root.join("worker");
+        std::fs::write(&worker, "#!/bin/sh\nprintf '%s\\n' \"$PLAN_PICK_TIMEOUT_SECONDS\" \"$PLAN_PICK_DEADLINE_UTC\"\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = PlanPickCli::try_parse_from([
+            "plan-pick", "--detached", "--timeout", "1200", "--log", "worker.log", "--ticket", "VSTA-484",
+        ]).unwrap().args;
+        let launch = DetachedLaunch::new(&args, &root, &worker, &Default::default(), 123);
+        let before = chrono::Utc::now().timestamp();
+        let argv: Vec<_> = launch.command.get_args().collect();
+        let bash = argv.iter().position(|arg| *arg == "bash").unwrap();
+        let output = std::process::Command::new("bash")
+            .args(&argv[bash + 1..])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let after = chrono::Utc::now().timestamp();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let log = std::fs::read_to_string(root.join(&launch.log)).unwrap();
+        let mut lines = log.lines();
+        assert_eq!(lines.next(), Some("1200"));
+        let deadline = lines.next().unwrap();
+        let stamp = chrono::DateTime::parse_from_rfc3339(deadline).unwrap().timestamp();
+        assert!((before + 1198..=after + 1202).contains(&stamp), "{deadline}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
