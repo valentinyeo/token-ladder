@@ -2033,7 +2033,7 @@ mod tests {
             assert!(lane_in_rung(&cfg, &cfg.lane(expected).unwrap(), Rung::Hard));
             let command = result.command.unwrap();
             let (flags, author) = if expected == "claude" {
-                ("--model claude-opus-5-5 --effort high", "anthropic/claude-opus-5-5")
+                ("--model claude-opus-5-6 --effort high", "anthropic/claude-opus-5-6")
             } else {
                 ("--model gemini-4-neon-high", "google/gemini-4-neon-high")
             };
@@ -2131,7 +2131,7 @@ mod tests {
                     let flags = match rung {
                         Rung::Medium => "--model claude-sonnet-5-5 --effort medium",
                         Rung::Light => "--model claude-haiku-5-5 --effort low",
-                        Rung::Hard => "--model claude-opus-5-5 --effort high",
+                        Rung::Hard => "--model claude-opus-5-6 --effort high",
                     };
                     assert!(command.contains(flags), "{command}");
                 }
