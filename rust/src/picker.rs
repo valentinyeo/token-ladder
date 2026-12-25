@@ -525,10 +525,31 @@ pub fn pick(ctx: &PickContext<'_>, rung_ctx: &RungContext) -> PickResult {
         .find(|item| item.pace.is_some_and(|pace| pace < HEAVY_FALLBACK_PACE));
     burn.sort_by(|left, right| left.1.partial_cmp(&right.1).unwrap_or(Ordering::Equal));
     let burn_first: Option<(&LaneSpec, f64)> = burn.first().copied();
+    let prefer_heavy = ctx.lane.cfg.prefer_heavy_for_rung(rung);
+    let heavy_for = |target: Rung| {
+        heavy
+            .iter()
+            .find(|item| lane_in_rung(ctx.lane.cfg, item.lane, target))
+    };
+    let heavy_live_for = |target: Rung| {
+        heavy.iter().find(|item| {
+            (target != Rung::Light || lane_in_rung(ctx.lane.cfg, item.lane, Rung::Light))
+                && lane_pool(item.lane, ctx.lane.pools).is_some()
+        })
+    };
     let normal: Option<&Rated<'_>> = match rung {
-        Rung::Light => primary.first().or_else(|| last_resort.first()).or_else(|| {
-            heavy.iter().find(|item| lane_in_rung(ctx.lane.cfg, item.lane, Rung::Light))
-        }),
+        Rung::Light if prefer_heavy => heavy_live_for(Rung::Light)
+            .or_else(|| primary.first())
+            .or_else(|| last_resort.first())
+            .or_else(|| heavy_for(Rung::Light)),
+        Rung::Light => primary
+            .first()
+            .or_else(|| last_resort.first())
+            .or_else(|| heavy_for(Rung::Light)),
+        Rung::Medium if prefer_heavy => heavy_live_for(Rung::Medium)
+            .or_else(|| primary.first())
+            .or_else(|| last_resort.first())
+            .or(heavy_under_pace),
         Rung::Medium => primary
             .first()
             .or_else(|| last_resort.first())
@@ -1972,7 +1993,7 @@ mod tests {
     }
 
     #[test]
-    fn light_uses_workhorses_then_unprotected_small_models() {
+    fn light_prefers_opus_then_falls_back_to_workhorses_and_unprotected_small_models() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
         let mut cfg = Config::load(&path).unwrap();
         let credits = Credits::new();
@@ -1984,12 +2005,12 @@ mod tests {
             ("codex".to_string(), quiet_codex_pool(0.3)),
             ("google".to_string(), quiet_codex_pool(0.1)),
         ]);
-        assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "opencode");
-        pools.get_mut("opencode").unwrap().state = Some("OFF".to_string());
         let result = pick(&context(&cfg, &pools, &credits, &limits), &rung);
         assert_eq!(result.plan, "claude");
-        assert!(result.command.unwrap().contains("claude-haiku-5-5"));
+        assert!(result.command.unwrap().contains("--model claude-opus-5-6 --effort low"));
         pools.get_mut("claude").unwrap().state = Some("OFF".to_string());
+        assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "opencode");
+        pools.get_mut("opencode").unwrap().state = Some("OFF".to_string());
         assert_eq!(pick(&context(&cfg, &pools, &credits, &limits), &rung).plan, "none");
         cfg.orchestrator_lane = Some("claude".to_string());
         pools.get_mut("claude").unwrap().state = Some("ON".to_string());
@@ -2043,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_medium_prefers_workhorses_then_the_lowest_pace_heavy_under_the_cap() {
+    fn repo_medium_prefers_opus_first_then_falls_back_to_workhorses_when_claude_is_off_or_over_pace() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
         let cfg = Config::load(&path).unwrap();
         let credits = Credits::new();
@@ -2066,6 +2087,15 @@ mod tests {
         }
         pools.insert("claude".to_string(), quiet_codex_pool(0.2));
         pools.insert("codex".to_string(), quiet_codex_pool(0.1));
+        pools.insert("opencode".to_string(), credit_lane_pool(0.7));
+        let first = pick(&context(&cfg, &pools, &credits, &limits), &RungContext::fixed(Rung::Medium));
+        assert_eq!(first.plan, "claude");
+        assert!(first.reason.starts_with("rung medium: heavy lane claude"));
+        let first_cmd = first.command.unwrap();
+        assert!(first_cmd.contains("--model claude-opus-5-6 --effort medium"), "{first_cmd}");
+        assert_eq!(crate::runner::author_model(&first_cmd).as_deref(), Some("anthropic/claude-opus-5-6"));
+        pools.insert("opencode".to_string(), Pool { state: Some("OFF".to_string()), ..Pool::default() });
+        pools.insert("claude".to_string(), Pool { state: Some("OFF".to_string()), ..Pool::default() });
         for (key, expected) in [
             ("credit:commandcode", "commandcode"),
             ("opencode", "opencode"),
@@ -2079,8 +2109,8 @@ mod tests {
         }
         for (claude_pace, expected) in [
             (0.3, "claude"),
-            (HEAVY_FALLBACK_PACE, "none"),
-            (0.9, "none"),
+            (1.0, "claude"),
+            (1.2, "none"),
         ] {
             pools.insert("claude".to_string(), quiet_codex_pool(claude_pace));
             let ctx = context(&cfg, &pools, &credits, &limits);
@@ -2096,8 +2126,8 @@ mod tests {
                     Rung::Medium
                 ));
                 let command = result.command.unwrap();
-                assert!(command.contains("--model claude-sonnet-5-5 --effort medium"), "{command}");
-                assert_eq!(crate::runner::author_model(&command).as_deref(), Some("anthropic/claude-sonnet-5-5"));
+                assert!(command.contains("--model claude-opus-5-6 --effort medium"), "{command}");
+                assert_eq!(crate::runner::author_model(&command).as_deref(), Some("anthropic/claude-opus-5-6"));
             }
         }
     }
@@ -2129,8 +2159,8 @@ mod tests {
                     assert_eq!(result.plan, "claude", "{state}: {name}: {}", result.reason);
                     let command = result.command.unwrap();
                     let flags = match rung {
-                        Rung::Medium => "--model claude-sonnet-5-5 --effort medium",
-                        Rung::Light => "--model claude-haiku-5-5 --effort low",
+                        Rung::Medium => "--model claude-opus-5-6 --effort medium",
+                        Rung::Light => "--model claude-opus-5-6 --effort low",
                         Rung::Hard => "--model claude-opus-5-6 --effort high",
                     };
                     assert!(command.contains(flags), "{command}");

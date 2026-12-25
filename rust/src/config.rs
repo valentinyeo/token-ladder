@@ -347,6 +347,8 @@ pub struct Config {
     #[serde(default)]
     pub orchestrator_worker_rungs: Option<Vec<String>>,
     #[serde(default)]
+    pub prefer_heavy_rungs: Option<Vec<String>>,
+    #[serde(default)]
     pub lanes: Vec<LaneSpec>,
     #[serde(default)]
     pub rungs: RungTable,
@@ -434,6 +436,7 @@ impl Default for Config {
             orchestrator_lane: None,
             orchestrator_reserve_pct: None,
             orchestrator_worker_rungs: None,
+            prefer_heavy_rungs: None,
             lanes: Vec::new(),
             rungs: RungTable::default(),
             plans: Vec::new(),
@@ -469,6 +472,14 @@ impl Config {
     pub fn is_orchestrator_lane(&self, lane: &LaneSpec) -> bool {
         lane.chat_only
             || self.orchestrator_lane_name().is_some_and(|name| name.eq_ignore_ascii_case(&lane.lane))
+    }
+
+    pub fn prefer_heavy_for_rung(&self, rung: Rung) -> bool {
+        self.prefer_heavy_rungs.as_deref().is_some_and(|rungs| {
+            rungs
+                .iter()
+                .any(|name| name.trim().eq_ignore_ascii_case(rung.as_str()))
+        })
     }
 
     pub fn orchestrator_worker_ceiling(&self) -> Option<f64> {
@@ -1317,6 +1328,9 @@ mod tests {
     fn repo_config_carries_rungs_and_plans() {
         let config = repo_config();
         assert!(config.rungs.configured());
+        assert!(config.prefer_heavy_for_rung(Rung::Light));
+        assert!(config.prefer_heavy_for_rung(Rung::Medium));
+        assert!(!config.prefer_heavy_for_rung(Rung::Hard));
         assert_eq!(config.rungs.lanes(Rung::Hard)[0].lane, "claude");
         assert!(config.rungs.lanes(Rung::Medium).len() >= 4);
         for rung in [Rung::Light, Rung::Medium, Rung::Hard] {
@@ -1325,7 +1339,7 @@ mod tests {
         }
         for rung in [Rung::Light, Rung::Medium] {
             let names: Vec<&str> = config.rungs.lanes(rung).iter().map(|item| item.lane.as_str()).collect();
-            assert_eq!(&names[..2], ["opencode", "commandcode"], "{rung}");
+            assert_eq!(&names[..3], ["claude", "opencode", "commandcode"], "{rung}");
             for retired in ["vercel", "vercel-zai", "openrouter", "cursor"] {
                 assert!(!names.contains(&retired), "{rung} still lists {retired}");
             }

@@ -39,6 +39,22 @@ for lane_name, env_name in [
 pace_warn_ratio = config["pace_warn_ratio"]
 assert pace_warn_ratio == 1.1, "pace_warn_ratio drifted from modeled value"
 
+assert "pub fn prefer_heavy_for_rung(&self, rung: Rung) -> bool" in config_rs, (
+    "missing Config::prefer_heavy_for_rung signature"
+)
+assert "prefer_heavy_for_rung(rung)" in picker_rs, (
+    "picker::pick missing prefer_heavy_for_rung check"
+)
+assert config.get("prefer_heavy_rungs") == ["light", "medium"], (
+    "prefer_heavy_rungs drifted from expected default"
+)
+for rung_name in ("light", "medium", "hard"):
+    entries = config["rungs"][rung_name]
+    assert entries[0]["lane"] == "claude", f"{rung_name} rung does not lead with claude"
+    assert entries[0]["model"] == "claude-opus-5-6", (
+        f"{rung_name} rung claude model is not claude-opus-5-6"
+    )
+
 
 def pool_is_off(state, used_up, used_pct):
     normalized = (state or "").upper()

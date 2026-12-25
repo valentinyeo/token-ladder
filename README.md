@@ -95,8 +95,8 @@ The values are `light`, `medium`, and `hard`. No line means `medium`. Invalid or
 
 `config.json` `rungs` lists allowed lanes in order. Each entry can override `model` and `effort`.
 
-- Light uses the DeepSeek V4.1 Flash workhorses, OpenCode Go Plus (`opencode`) then CommandCode GOAT (`commandcode`), first with `low` thinking. When those pools are unavailable, it falls back to Claude Haiku 5.5 (`claude-haiku-5-5`) or Gemini 3.8 Flash (`gemini-3.8-flash`) at low effort, excluding the protected subscription.
-- Medium tries the same two workhorses with `medium` thinking first, then Claude `claude-sonnet-5-5` or Antigravity `gemini-4-neon-medium` at medium effort below 0.80x pace, lowest pace first.
+- Light prefers Claude Opus 5.6 (`claude-opus-5-6`) at `low` effort while the Claude pool is ready, falling back to the DeepSeek V4.1 Flash workhorses (`opencode`, then `commandcode`) with `low` thinking or Antigravity `gemini-3.8-flash` (when unprotected).
+- Medium prefers Claude Opus 5.6 (`claude-opus-5-6`) at `medium` effort while the Claude pool is ready, falling back to the workhorses (`opencode`, then `commandcode`) with `medium` thinking or Antigravity `gemini-4-neon-medium` (when unprotected).
 - Hard allows Claude `claude-opus-5-6` and Antigravity `gemini-4-neon-high` at high effort, lowest pace first.
 - The retired Vercel Token Pass (`vercel`, `vercel-zai`), OpenRouter and Cursor lanes stay defined under `lanes` but appear on no rung, so automatic picks never reach them. Codex stays defined under `lanes` and `plans` for explicit `--lane codex` pins and display only.
 
