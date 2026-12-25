@@ -607,11 +607,11 @@ fn plan_pick_run_claude_and_anthropic_pins_apply_medium_overrides() {
                 assert_eq!(sandbox.launches()[0]["lane"], "claude");
                 assert_eq!(
                     sandbox.worktree_text("author.txt"),
-                    "anthropic/claude-sonnet-5-5"
+                    "anthropic/claude-opus-5-6"
                 );
                 let args = sandbox.worktree_text("args.txt");
                 assert!(
-                    args.contains("--model\nclaude-sonnet-5-5\n--effort\nmedium\n"),
+                    args.contains("--model\nclaude-opus-5-6\n--effort\nmedium\n"),
                     "{args}"
                 );
                 assert!(
@@ -620,7 +620,7 @@ fn plan_pick_run_claude_and_anthropic_pins_apply_medium_overrides() {
                 );
                 assert!(args.contains("Ticket: VSTA-343"), "{args}");
                 assert!(
-                    args.contains("Author model: anthropic/claude-sonnet-5-5"),
+                    args.contains("Author model: anthropic/claude-opus-5-6"),
                     "{args}"
                 );
             } else {

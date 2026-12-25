@@ -19,6 +19,7 @@ Invariants the model asserts by name:
 - `pinned_lane_eligibility` refuses with `pool OFF` iff `credit_unknown` is true or `pool.is_off()` is true; it never rejects `unknown` or `WARN` as `pool OFF`.
 - `pool_skip` (unpinned) refuses with `pool OFF` iff `credit_unknown` or `pool.is_off()` is true, and refuses with `ahead of pace` iff `pace_ratio > pace_warn_ratio`.
 - Explicit pinning ignores `pace_ratio` when `pool.is_off()` is false and `credit_unknown` is false.
+- `prefer_heavy_rungs` (`["light", "medium"]`) puts `claude` (`claude-opus-5-6`) first across `light`, `medium`, and `hard` rungs while Claude's pool is live and ready, falling back to workhorses otherwise.
 - Configured `opencode` and `commandcode` lanes inject their API keys through `yeo-key` rather than relying on host-local plaintext auth files.
 
 These are bounded safety claims over pool and pin eligibility, not a proof for network I/O, clock skew, or arbitrary shell quoting.

@@ -2,6 +2,7 @@
   "orchestrator_lane": "antigravity",
   "orchestrator_reserve_pct": 30,
   "orchestrator_worker_rungs": ["hard"],
+  "prefer_heavy_rungs": ["light", "medium"],
   "grok_stale_hours": 3,
   "opencode_reader_command": ["python3", "~/projects/poteto-2-advisor/bin/opencode-read"],
   "opencode_credit_floor_usd": 2,
@@ -214,16 +215,16 @@
   "rungs": {
     "light": [
       {
+        "lane": "claude",
+        "model": "claude-opus-5-6",
+        "effort": "low"
+      },
+      {
         "lane": "opencode",
         "effort": "low"
       },
       {
         "lane": "commandcode",
-        "effort": "low"
-      },
-      {
-        "lane": "claude",
-        "model": "claude-haiku-5-5",
         "effort": "low"
       },
       {
@@ -234,15 +235,15 @@
     ],
     "medium": [
       {
+        "lane": "claude",
+        "model": "claude-opus-5-6",
+        "effort": "medium"
+      },
+      {
         "lane": "opencode"
       },
       {
         "lane": "commandcode"
-      },
-      {
-        "lane": "claude",
-        "model": "claude-sonnet-5-5",
-        "effort": "medium"
       },
       {
         "lane": "antigravity",
